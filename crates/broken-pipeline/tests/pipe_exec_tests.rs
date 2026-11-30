@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use broken_pipeline::{
-    compile, OpOutput, PipeOperator, Pipeline, PipelineChannel, SinkOperator, TaskContext, ThreadId,
+    compile, OpOutput, PipeOperator, Pipeline, PipelineChannel, SharedResumer, SinkOperator,
+    TaskContext, ThreadId,
 };
 
 use support::{
     awaiter_resumers, shared_pipe, shared_sink, shared_source, test_context, trace, trace_log,
-    traces, ScriptOutput, ScriptedPipe, ScriptedSink, ScriptedSource, Step, TestTypes,
+    traces, ScriptOutput, ScriptedPipe, ScriptedSink, ScriptedSource, Step, TestResumer, TestTypes,
 };
 
 #[test]
@@ -240,6 +241,81 @@ fn pipe_yield_handshake_maps_to_task_yield_then_continue() {
             trace("Source", "Source", None, "FINISHED"),
         ]
     );
+}
+
+#[test]
+fn yielded_channel_resumes_before_an_earlier_ready_channel() {
+    let trace_log = trace_log();
+    let earlier = shared_source(ScriptedSource::new(
+        "Earlier",
+        vec![vec![
+            Step::blocked(),
+            Step::output(ScriptOutput::SourcePipeHasMore(2)),
+            Step::output(ScriptOutput::Finished(None)),
+        ]],
+        Arc::clone(&trace_log),
+    ));
+    let later = shared_source(ScriptedSource::new(
+        "Later",
+        vec![vec![
+            Step::output(ScriptOutput::SourcePipeHasMore(1)),
+            Step::output(ScriptOutput::Finished(None)),
+        ]],
+        Arc::clone(&trace_log),
+    ));
+    let pipe = shared_pipe(ScriptedPipe::new(
+        "Pipe",
+        vec![vec![
+            Step::output(ScriptOutput::PipeYield).with_expected_input(Some(1)),
+            Step::output(ScriptOutput::PipeYieldBack).with_expected_null_input(),
+            Step::output(ScriptOutput::PipeEven(1)).with_expected_null_input(),
+        ]],
+        vec![],
+        None,
+        Arc::clone(&trace_log),
+    ));
+    let sink = shared_sink(ScriptedSink::new(
+        "Sink",
+        vec![vec![
+            Step::output(ScriptOutput::PipeSinkNeedsMore).with_expected_input(Some(2)),
+            Step::output(ScriptOutput::PipeSinkNeedsMore).with_expected_input(Some(1)),
+        ]],
+        Arc::clone(&trace_log),
+    ));
+    let pipeline = Pipeline::<TestTypes>::new(
+        "YieldAcrossChannels",
+        vec![
+            PipelineChannel::new(earlier, vec![]),
+            PipelineChannel::new(later, vec![pipe]),
+        ],
+        sink,
+    );
+    let runtime = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let resumer: SharedResumer = Arc::new(TestResumer::default());
+    let ctx = TaskContext::new(
+        0,
+        Arc::new({
+            let resumer = resumer.clone();
+            move || Ok(resumer.clone())
+        }),
+        Arc::new(|_| panic!("another channel is runnable")),
+    );
+
+    assert!(runtime.step(&ctx, 0).unwrap().is_yield());
+    resumer.resume();
+    assert!(runtime.step(&ctx, 0).unwrap().is_continue());
+    assert_eq!(
+        traces(&trace_log),
+        vec![
+            trace("Earlier", "Source", None, "BLOCKED"),
+            trace("Later", "Source", None, "SOURCE_PIPE_HAS_MORE"),
+            trace("Pipe", "Pipe", Some(Some(1)), "PIPE_YIELD"),
+            trace("Pipe", "Pipe", Some(None), "PIPE_YIELD_BACK"),
+        ]
+    );
+    assert!(runtime.step(&ctx, 0).unwrap().is_continue());
+    assert!(runtime.step(&ctx, 0).unwrap().is_continue());
+    assert!(runtime.step(&ctx, 0).unwrap().is_finished());
 }
 
 #[test]

@@ -268,7 +268,10 @@ impl ExecTaskLocal {
         let mut blocked_resumers = Vec::new();
         let mut last_outcome = LastOutcome::Continue;
 
-        for (channel_id, channel) in channels.iter().enumerate() {
+        // The scheduler sent this step to I/O for the channel that yielded.
+        // Its YieldBack ends the step before ordinary channel scanning resumes.
+        let first_channel = self.yielded_channel.take().unwrap_or(0);
+        for (channel_id, channel) in channels.iter().enumerate().skip(first_channel) {
             if cancelled.load(Ordering::Acquire) {
                 return Ok(TaskStatus::Cancelled);
             }
@@ -315,7 +318,10 @@ impl ExecTaskLocal {
             let finished_or_blocked = matches!(&out, OpOutput::Finished(_) | OpOutput::Blocked(_));
 
             last_outcome = match &out {
-                OpOutput::PipeYield => LastOutcome::Yield,
+                OpOutput::PipeYield => {
+                    self.yielded_channel = Some(channel_id);
+                    LastOutcome::Yield
+                }
                 OpOutput::Cancelled => LastOutcome::Cancelled,
                 _ => LastOutcome::Continue,
             };
@@ -358,6 +364,7 @@ struct ExecTaskLocal {
     finished: Vec<bool>,
     resumers: Vec<Option<SharedResumer>>,
     channels: Vec<ChannelTaskLocal>,
+    yielded_channel: Option<usize>,
 }
 
 impl ExecTaskLocal {
@@ -368,6 +375,7 @@ impl ExecTaskLocal {
             channels: (0..num_channels)
                 .map(|_| ChannelTaskLocal::default())
                 .collect(),
+            yielded_channel: None,
         }
     }
 }

@@ -211,7 +211,13 @@ impl<T: PipelineTypes> ExecState<T> {
         let mut blocked_resumers = Vec::new();
         let mut last_outcome = LastOutcome::Continue;
 
-        for channel_id in 0..self.channels.len() {
+        // Resume the channel whose callback yielded to the I/O lane. Its
+        // YieldBack ends this step before ordinary channel scanning resumes.
+        let first_channel = self.thread_locals[thread_id]
+            .yielded_channel
+            .take()
+            .unwrap_or(0);
+        for channel_id in first_channel..self.channels.len() {
             if self.thread_locals[thread_id].finished[channel_id] {
                 continue;
             }
@@ -254,7 +260,10 @@ impl<T: PipelineTypes> ExecState<T> {
             let finished_or_blocked = matches!(&out, OpOutput::Finished(_) | OpOutput::Blocked(_));
 
             last_outcome = match &out {
-                OpOutput::PipeYield => LastOutcome::Yield,
+                OpOutput::PipeYield => {
+                    self.thread_locals[thread_id].yielded_channel = Some(channel_id);
+                    LastOutcome::Yield
+                }
                 OpOutput::Cancelled => LastOutcome::Cancelled,
                 _ => LastOutcome::Continue,
             };
@@ -293,6 +302,7 @@ enum LastOutcome {
 struct ExecThreadLocal {
     finished: Vec<bool>,
     resumers: Vec<Option<SharedResumer>>,
+    yielded_channel: Option<usize>,
 }
 
 impl ExecThreadLocal {
@@ -300,6 +310,7 @@ impl ExecThreadLocal {
         Self {
             finished: vec![false; num_channels],
             resumers: vec![None; num_channels],
+            yielded_channel: None,
         }
     }
 }

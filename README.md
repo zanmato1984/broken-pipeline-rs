@@ -80,7 +80,14 @@ for backend in backends {
 ```
 
 A complete, runnable example (operators included) is in the `broken-pipeline` crate
-documentation (`cargo doc --open -p broken-pipeline`).
+documentation (`cargo doc --open -p broken-pipeline`). The schedule crate's
+`union_all` example runs a two-channel pipeline on `AsyncDualPoolScheduler`:
+
+```bash
+cargo run -p broken-pipeline-schedule --example union_all --no-default-features
+```
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ## Features
 

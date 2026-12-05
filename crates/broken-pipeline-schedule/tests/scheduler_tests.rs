@@ -6,7 +6,7 @@ use std::time::Duration;
 use arrow_schema::ArrowError;
 use broken_pipeline::{
     traits::arrow::ArrowTypes, BpResult, Continuation, PipelineTypes, SharedResumer, Task,
-    TaskGroup, TaskHint, TaskHintType, TaskStatus,
+    TaskGroup, TaskHint, TaskStatus,
 };
 use broken_pipeline_schedule::{
     AsyncDualPoolScheduler, NaiveParallelScheduler, ParallelCoroScheduler, ScheduleError,
@@ -101,9 +101,7 @@ fn run_scheduler_suite<S: Scheduler<ArrowTypes> + Default>() {
             }
             Ok(TaskStatus::Finished)
         },
-        TaskHint {
-            kind: TaskHintType::Io,
-        },
+        TaskHint::io(),
     );
 
     let blocked_future = thread::spawn(move || run_task_group::<S>(blocked_task, 8, None));

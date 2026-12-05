@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use broken_pipeline::{
     compile, BpResult, Continuation, OpOutput, PipeOperator, Pipeline, PipelineChannel,
     PipelineTypes, SharedResumer, SinkOperator, SourceOperator, Task, TaskContext, TaskGroup,
-    TaskHint, TaskHintType, TaskStatus, ThreadId,
+    TaskHint, TaskStatus, ThreadId,
 };
 use broken_pipeline_schedule::{
     AsyncDualPoolScheduler, NaiveParallelScheduler, ParallelCoroScheduler, ScheduleError,
@@ -215,9 +215,7 @@ fn async_dual_pool_routes_by_hint_and_yield() {
             task_names.lock().unwrap().insert(current_thread_name());
             Ok(TaskStatus::Finished)
         },
-        TaskHint {
-            kind: TaskHintType::Io,
-        },
+        TaskHint::io(),
     );
     let cont_names = Arc::clone(&names);
     let continuation = Continuation::with_hint(
@@ -226,9 +224,7 @@ fn async_dual_pool_routes_by_hint_and_yield() {
             cont_names.lock().unwrap().insert(current_thread_name());
             Ok(TaskStatus::Finished)
         },
-        TaskHint {
-            kind: TaskHintType::Io,
-        },
+        TaskHint::io(),
     );
     let group = TaskGroup::with_continuation("G", task, 4, continuation);
     assert!(scheduler

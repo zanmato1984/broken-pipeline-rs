@@ -35,6 +35,7 @@ fn task_context_and_status_helpers_match_cpp_contract() {
     assert_eq!(TaskStatus::Yield.label(), "YIELD");
     assert_eq!(TaskStatus::Finished.label(), "FINISHED");
     assert_eq!(TaskStatus::Cancelled.label(), "CANCELLED");
+    assert_eq!(TaskStatus::Finished.to_string(), "FINISHED");
 
     let blocked = TaskStatus::Blocked(Arc::new(NoopAwaiter));
     assert!(blocked.is_blocked());

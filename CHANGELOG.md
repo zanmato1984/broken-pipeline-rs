@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to this workspace are recorded here. Both crates share one
+version; neither is published yet.
+
+## Unreleased
+
+### Fixed
+
+- `PipeExec` ran every task instance of a stage under one lock, so a stage with
+  `dop = N` executed serially. Each task instance now owns its state.
+- Every scheduler ran all task instances of a group on one thread and polled blocked
+  tasks. The schedulers now use real thread pools and event-driven wake-ups;
+  `AsyncDualPoolScheduler` honors its pool sizes, `TaskHint` and `Yield`.
+- A task that failed while a sibling was blocked hung the group forever, and a task
+  blocked on an awaiter that never fired leaked its whole group. Cancellation now
+  wakes blocked task instances, and finished, failed and cancelled groups are freed.
+- `compile` placed stages wrongly when channels share a pipe, so an implicit source
+  could run before its pipe had seen all of its input. Stages are now ordered by
+  dependency.
+- A pipe shared by several channels could be fed while it still had output pending
+  for another channel, and was drained once per channel, before the other channels
+  were done. The runtime now keeps the pipe's per-lane contract (see `PipeExec`).
+- `compile` silently dropped all but the first of several channels sharing a source.
+- Channels in stages built from implicit sources reported the wrong input id.
+- A blocked task waited on the same resumer more than once when several channels
+  blocked on it.
+- The MSRV CI job tested the stable toolchain; it now runs Rust 1.85.
+
+### Changed
+
+- `compile` returns `Result<PipelineExec, CompileError>` and rejects a pipeline it
+  cannot run: `dop` 0, one source feeding two channels, a pipe listed twice in one
+  channel, or channels that share a pipe but not every pipe after it.
+- The Apache Arrow binding is behind the default `arrow` feature.
+- Dropping a `TaskGroupHandle` cancels its group; call `wait` or `detach`.
+- A task group reports the error of the first task to fail.
+- An operator output that breaks the protocol fails the plan with
+  `PipelineTypes::protocol_error` if the binding defines it (the Arrow binding does),
+  and panics otherwise. An operator panic cancels the plan.
+- Status logging in the schedulers is opt-in (`with_status_log`).
+
+### Added
+
+- `Scheduler` trait implemented by all four schedulers, and
+  `TaskGroupHandle::cancel`.
+- `TaskHint::cpu()` and `TaskHint::io()`; `Display` for `TaskStatus`.
+- API documentation for every public item, a runnable crate-level example, and the
+  `union_all` example of the schedule crate.
+- Tests ported from the C++ protocol matrix, scheduler behavior and stress tests,
+  and a CI matrix over Linux and macOS, both feature sets, clippy, rustdoc and the
+  MSRV.

@@ -212,6 +212,12 @@ impl fmt::Debug for TaskStatus {
     }
 }
 
+impl fmt::Display for TaskStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// Kind of work a task mostly does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TaskHintType {
@@ -229,11 +235,25 @@ pub struct TaskHint {
     pub kind: TaskHintType,
 }
 
-impl Default for TaskHint {
-    fn default() -> Self {
+impl TaskHint {
+    /// CPU-bound work (the default).
+    pub const fn cpu() -> Self {
         Self {
             kind: TaskHintType::Cpu,
         }
+    }
+
+    /// IO-bound work, such as file reads/writes or network RPCs.
+    pub const fn io() -> Self {
+        Self {
+            kind: TaskHintType::Io,
+        }
+    }
+}
+
+impl Default for TaskHint {
+    fn default() -> Self {
+        Self::cpu()
     }
 }
 

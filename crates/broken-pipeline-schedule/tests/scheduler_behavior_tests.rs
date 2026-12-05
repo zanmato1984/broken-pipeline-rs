@@ -428,6 +428,62 @@ fn cancel_wakes_a_blocked_continuation() {
     }
 }
 
+// A cancel stops what comes next, not the steps already running. A group whose task
+// instances all finish in the steps they were in when it was cancelled finishes, as
+// with the C++ schedulers, unless it has a continuation: that is not run once the
+// group is cancelled, and the group ends `Cancelled`.
+#[test]
+fn cancel_while_every_task_instance_finishes_its_running_step() {
+    for (name, scheduler) in all_schedulers() {
+        for with_continuation in [false, true] {
+            // Steps of a sequential group never overlap: one task instance.
+            let tasks = if scheduler.parallel() { 2 } else { 1 };
+            let (inside, go) = (
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let task = {
+                let (inside, go) = (Arc::clone(&inside), Arc::clone(&go));
+                Task::new("Finishing", move |_, _| {
+                    inside.fetch_add(1, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !go.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        thread::yield_now();
+                    }
+                    Ok(TaskStatus::Finished)
+                })
+            };
+            let continued = Arc::new(AtomicBool::new(false));
+            let group = if with_continuation {
+                let continued = Arc::clone(&continued);
+                let continuation = Continuation::new("Cont", move |_| {
+                    continued.store(true, Ordering::SeqCst);
+                    Ok(TaskStatus::Finished)
+                });
+                TaskGroup::with_continuation("G", task, tasks, continuation)
+            } else {
+                TaskGroup::new("G", task, tasks)
+            };
+            let handle = scheduler.schedule(group, scheduler.ctx());
+            wait_until(name, "steps never started", || {
+                inside.load(Ordering::SeqCst) == tasks
+            });
+            handle.cancel();
+            go.store(true, Ordering::SeqCst);
+            let status = with_timeout(name, move || handle.wait()).unwrap();
+            if with_continuation {
+                assert!(status.is_cancelled(), "{name}: {status:?}");
+                assert!(
+                    !continued.load(Ordering::SeqCst),
+                    "{name}: continuation ran"
+                );
+            } else {
+                assert!(status.is_finished(), "{name}: {status:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn cancelling_a_completed_group_changes_nothing() {
     for (name, scheduler) in all_schedulers() {

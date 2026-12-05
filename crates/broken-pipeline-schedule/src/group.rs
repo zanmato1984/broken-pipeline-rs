@@ -55,9 +55,12 @@ impl<T: ScheduleTypes> TaskGroupHandle<T> {
     ///
     /// Steps that are already running finish normally. Every later step, including
     /// the next step of a task blocked on an awaiter (which is woken for it) and the
-    /// continuation, is reported as `Cancelled` without invoking the task, so
-    /// [`TaskGroupHandle::wait`] returns `Ok(TaskStatus::Cancelled)` unless a task
-    /// failed first. Has no effect on a group that already completed.
+    /// continuation, is reported as `Cancelled` without invoking the task. So
+    /// [`TaskGroupHandle::wait`] returns the error of the first task to fail, if one
+    /// does; else `Ok(TaskStatus::Cancelled)` if a step was reported `Cancelled`; else
+    /// `Ok(TaskStatus::Finished)`: every task instance finished in the step it was
+    /// running, and the group has no continuation. Has no effect on a group that
+    /// already completed.
     pub fn cancel(&self) {
         if let Some(core) = self.core.upgrade() {
             core.cancel();

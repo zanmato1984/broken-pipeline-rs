@@ -308,20 +308,32 @@ impl PipeOperator<Types> for LimitPipe {
         let Some(rows) = input else {
             return Ok(OpOutput::PipeSinkNeedsMore);
         };
-        let mut take = 0;
-        let reserved = self
-            .taken
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |taken| {
-                take = rows.min(self.limit - taken);
-                (take > 0).then_some(taken + take)
-            });
-        let Ok(taken) = reserved else {
+        let Some((taken, take)) = reserve(&self.taken, self.limit, rows) else {
             return Ok(OpOutput::PipeSinkNeedsMore);
         };
         if taken + take == self.limit {
             ctx.context().stop_input(self.scope);
         }
         Ok(OpOutput::PipeEven(take))
+    }
+}
+
+/// Takes up to `rows` of the `limit` rows still allowed: returns how many were taken
+/// before and how many this call takes, or `None` once all of them are taken. The lanes
+/// race for them. (A `compare_exchange` loop: `fetch_update` is deprecated on newer
+/// toolchains, and its replacement is newer than the minimum supported Rust.)
+fn reserve(taken: &AtomicU64, limit: u64, rows: u64) -> Option<(u64, u64)> {
+    let mut before = taken.load(Ordering::SeqCst);
+    loop {
+        let take = rows.min(limit - before);
+        if take == 0 {
+            return None;
+        }
+        match taken.compare_exchange_weak(before, before + take, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => return Some((before, take)),
+            Err(now) => before = now,
+        }
     }
 }
 

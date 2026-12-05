@@ -2,7 +2,7 @@
 //! by the pool-based schedulers.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use broken_pipeline::{
@@ -112,8 +112,18 @@ impl<T: ScheduleTypes> TaskGroupHandle<T> {
     /// tasks fails (while its other task instances may still run), or when it
     /// completes without finishing otherwise, such as `Cancelled`; at once if that
     /// happened already. Never called if the group finishes.
-    pub(crate) fn on_failure(&self, watcher: impl FnOnce() + Send + 'static) {
+    ///
+    /// `watcher` gets the failure's place in the order in which failures were
+    /// recorded, process-wide: one recorded before it, in any group, has a smaller
+    /// number, however late its own watcher is registered or called.
+    pub(crate) fn on_failure(&self, watcher: impl FnOnce(u64) + Send + 'static) {
         self.completion.watch_failure(Box::new(watcher));
+    }
+
+    /// The number [`TaskGroupHandle::on_failure`] gives the group's failure, if it
+    /// was recorded already.
+    pub(crate) fn failure_order(&self) -> Option<u64> {
+        self.completion.failure_order()
     }
 }
 
@@ -142,15 +152,25 @@ impl<T: ScheduleTypes> Drop for TaskGroupHandle<T> {
     }
 }
 
-type FailureWatcher = Box<dyn FnOnce() + Send>;
+type FailureWatcher = Box<dyn FnOnce(u64) + Send>;
+
+/// Numbers failures in the order they are recorded, across every group of every
+/// scheduler (see [`TaskGroupHandle::on_failure`]).
+static NEXT_FAILURE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a group is known not to finish.
+enum Outcome {
+    /// Not known yet: the watchers to call if it fails.
+    Pending(Vec<FailureWatcher>),
+    /// It will not finish; its failure's number from [`NEXT_FAILURE`].
+    Failed(u64),
+    Finished,
+}
 
 struct Completion<T: ScheduleTypes> {
     result: Mutex<Option<BpResult<TaskStatus, T>>>,
     done: Condvar,
-    /// Called once the group is known not to finish (see
-    /// [`TaskGroupHandle::on_failure`]). Once that is known, holds whether the group
-    /// failed instead, for watchers that come later.
-    failure_watchers: Mutex<Result<Vec<FailureWatcher>, bool>>,
+    outcome: Mutex<Outcome>,
 }
 
 impl<T: ScheduleTypes> Completion<T> {
@@ -158,21 +178,21 @@ impl<T: ScheduleTypes> Completion<T> {
         Self {
             result: Mutex::new(None),
             done: Condvar::new(),
-            failure_watchers: Mutex::new(Ok(Vec::new())),
+            outcome: Mutex::new(Outcome::Pending(Vec::new())),
         }
     }
 
+    /// Completes the group, once (a group completes once; later calls change
+    /// nothing).
     fn complete(&self, result: BpResult<TaskStatus, T>) {
-        let finished = matches!(&result, Ok(status) if status.is_finished());
-        {
-            let mut slot = self.result.lock().expect("completion mutex poisoned");
-            if slot.is_some() {
-                return;
-            }
+        // Settled first, so that a failure is recorded, and its watchers told, before
+        // a thread waiting for the group sees it end.
+        self.settle(!matches!(&result, Ok(status) if status.is_finished()));
+        let mut slot = self.result.lock().expect("completion mutex poisoned");
+        if slot.is_none() {
             *slot = Some(result);
             self.done.notify_all();
         }
-        self.settle(!finished);
     }
 
     /// A task of the group failed: the group will not finish.
@@ -180,39 +200,49 @@ impl<T: ScheduleTypes> Completion<T> {
         self.settle(true);
     }
 
-    /// Records whether the group failed, the first time only, and calls the failure
-    /// watchers if it did.
+    /// Records whether the group failed, the first time only; if it did, numbers the
+    /// failure and calls the failure watchers.
     fn settle(&self, failed: bool) {
-        let watchers = {
-            let mut state = self
-                .failure_watchers
-                .lock()
-                .expect("failure watchers mutex poisoned");
-            if state.is_err() {
+        let (number, watchers) = {
+            let mut outcome = self.outcome.lock().expect("outcome mutex poisoned");
+            if !matches!(*outcome, Outcome::Pending(_)) {
                 return;
             }
-            std::mem::replace(&mut *state, Err(failed))
+            // Taken under the lock: a watcher registered later gets the same number.
+            // (Read-modify-writes of one atomic are totally ordered, consistently with
+            // happens-before: a failure caused by this one gets a larger number.)
+            let number = failed.then(|| NEXT_FAILURE.fetch_add(1, Ordering::AcqRel));
+            let settled = number.map_or(Outcome::Finished, Outcome::Failed);
+            match std::mem::replace(&mut *outcome, settled) {
+                Outcome::Pending(watchers) => (number, watchers),
+                Outcome::Failed(_) | Outcome::Finished => unreachable!("settled twice"),
+            }
         };
         // A finished group drops its watchers here, outside the lock.
-        if failed {
-            for watcher in watchers.unwrap_or_default() {
-                watcher();
+        if let Some(number) = number {
+            for watcher in watchers {
+                watcher(number);
             }
         }
     }
 
     fn watch_failure(&self, watcher: FailureWatcher) {
-        let mut state = self
-            .failure_watchers
-            .lock()
-            .expect("failure watchers mutex poisoned");
-        match &mut *state {
-            Ok(pending) => pending.push(watcher),
-            Err(true) => {
-                drop(state);
-                watcher();
+        let mut outcome = self.outcome.lock().expect("outcome mutex poisoned");
+        match &mut *outcome {
+            Outcome::Pending(watchers) => watchers.push(watcher),
+            Outcome::Failed(number) => {
+                let number = *number;
+                drop(outcome);
+                watcher(number);
             }
-            Err(false) => {}
+            Outcome::Finished => {}
+        }
+    }
+
+    fn failure_order(&self) -> Option<u64> {
+        match *self.outcome.lock().expect("outcome mutex poisoned") {
+            Outcome::Failed(number) => Some(number),
+            Outcome::Pending(_) | Outcome::Finished => None,
         }
     }
 
@@ -486,11 +516,14 @@ impl<T: ScheduleTypes> GroupCore<T> {
                         .first_failed
                         .compare_exchange(NO_TASK, task_id, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok();
-                    self.cancel();
                     if first {
-                        // Now, not once the task instances still running end.
+                        // Now, not once the task instances still running end; and
+                        // before cancelling, so that a failure the cancellation brings
+                        // about (elsewhere, once this group lets go of what it held)
+                        // is recorded after this one.
                         self.completion.task_failed();
                     }
+                    self.cancel();
                 }
                 self.results.lock().expect("results mutex poisoned")[task_id] = Some(result);
                 if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {

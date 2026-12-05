@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use broken_pipeline::{
     PipelineTypes, SharedResumer, SharedSourceOp, SinkOperator, SourceOperator, Task, TaskContext,
     TaskGroup, TaskHint, TaskStatus, ThreadId,
 };
+use broken_pipeline_schedule::detail::{CallbackResumer, CoroResumer, SingleThreadResumer};
 use broken_pipeline_schedule::{
     run_pipeline, run_pipeline_with, AsyncDualPoolScheduler, CancellationToken,
     NaiveParallelScheduler, ParallelCoroScheduler, ScheduleError, ScheduleTypes, Scheduler,
@@ -1737,6 +1738,172 @@ fn run_pipeline_reports_the_root_cause_not_a_failure_it_caused() {
             run_pipeline(scheduler.as_scheduler(), &exec, &scheduler.ctx())
         });
         assert_eq!(status.err().as_deref(), Some("root cause"), "{name}");
+    }
+}
+
+/// Registers `callback` on a resumer made by any of the schedulers.
+fn add_callback(resumer: &SharedResumer, callback: impl Fn() + Send + Sync + 'static) {
+    let resumer = resumer.as_any();
+    if let Some(resumer) = resumer.downcast_ref::<CallbackResumer>() {
+        resumer.add_callback(callback);
+    } else if let Some(resumer) = resumer.downcast_ref::<CoroResumer>() {
+        resumer.add_callback(callback);
+    } else if let Some(resumer) = resumer.downcast_ref::<SingleThreadResumer>() {
+        resumer.add_callback(callback);
+    } else {
+        panic!("a resumer of none of the schedulers");
+    }
+}
+
+/// Emits nothing; its frontend fails, the root cause. Task 1 fails once task 0 is
+/// blocked holding the sending end of a channel (the frontend's connection to the
+/// sink's backend, say). The group lets go of it when it is cancelled because task 1
+/// failed: then, and not before, the channel is hung up.
+struct HangingUpSource {
+    frontend_tasks: usize,
+    sender: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+}
+
+impl SourceOperator<Types> for HangingUpSource {
+    fn name(&self) -> &str {
+        "HangingUpSource"
+    }
+    fn source(&self, _: &TaskContext<Types>, _: ThreadId) -> Result<OpOutput<i64>> {
+        Ok(OpOutput::Finished(None))
+    }
+    fn frontend(&self) -> Vec<TaskGroup<Types>> {
+        let sender = Arc::clone(&self.sender);
+        let blocked = Arc::new(AtomicBool::new(false));
+        let task = Task::new("Frontend", move |ctx: &TaskContext<Types>, task_id| {
+            match task_id {
+                0 => {
+                    // The resumer is never resumed: it, and the sender its callback
+                    // holds, live as long as the group keeps the task's awaiter.
+                    let resumer = ctx.make_resumer()?;
+                    let sender = sender.lock().unwrap().take();
+                    add_callback(&resumer, move || {
+                        let _held = &sender;
+                    });
+                    blocked.store(true, Ordering::SeqCst);
+                    Ok(TaskStatus::Blocked(ctx.make_awaiter(vec![resumer])?))
+                }
+                1 => {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !blocked.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        thread::yield_now();
+                    }
+                    Err("frontend failed".to_string())
+                }
+                _ => Ok(TaskStatus::Finished),
+            }
+        });
+        vec![TaskGroup::new("Frontend", task, self.frontend_tasks)]
+    }
+}
+
+/// Discards batches; its backend fails once the channel it reads is hung up on.
+struct HungUpSink {
+    receiver: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl SinkOperator<Types> for HungUpSink {
+    fn name(&self) -> &str {
+        "HungUpSink"
+    }
+    fn sink(&self, _: &TaskContext<Types>, _: ThreadId, _: Option<i64>) -> Result<OpOutput<i64>> {
+        Ok(OpOutput::PipeSinkNeedsMore)
+    }
+    fn backend(&self) -> Option<TaskGroup<Types>> {
+        let receiver = Arc::clone(&self.receiver);
+        let task = Task::with_hint(
+            "Receive",
+            move |_, _| match receiver.lock().unwrap().try_recv() {
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err("backend failed: the frontend hung up".to_string())
+                }
+                _ => {
+                    thread::yield_now();
+                    Ok(TaskStatus::Continue)
+                }
+            },
+            TaskHint::io(),
+        );
+        Some(TaskGroup::new("Receive", task, 1))
+    }
+}
+
+/// The source's frontend fails, then the sink's backend because of it.
+fn hang_up_pipeline(frontend_tasks: usize) -> Pipeline<Types> {
+    let (sender, receiver) = mpsc::channel();
+    let source: SharedSourceOp<Types> = Arc::new(HangingUpSource {
+        frontend_tasks,
+        sender: Arc::new(Mutex::new(Some(sender))),
+    });
+    Pipeline::<Types>::new(
+        "HangUp",
+        vec![PipelineChannel::new(source, vec![])],
+        Arc::new(HungUpSink {
+            receiver: Arc::new(Mutex::new(receiver)),
+        }),
+    )
+}
+
+// Starting a large group takes a while, and its task 0 fails (and its failure brings
+// about the backend's) long before the scheduler returns its handle, the run's first
+// chance to watch it. The run hears of the backend's failure first, but must report
+// the frontend's, the first to occur.
+#[test]
+fn run_pipeline_reports_a_root_cause_that_failed_before_its_group_was_started() {
+    for (name, scheduler) in all_schedulers() {
+        // Starting this many task instances takes over a millisecond (a thread each
+        // for the naive scheduler).
+        let frontend_tasks = if name == "naive" { 256 } else { 10_000 };
+        let statuses = with_timeout(name, move || {
+            (0..3)
+                .map(|_| {
+                    let exec = compile(&hang_up_pipeline(frontend_tasks), 1).unwrap();
+                    run_pipeline(scheduler.as_scheduler(), &exec, &scheduler.ctx())
+                })
+                .collect::<Vec<_>>()
+        });
+        for status in statuses {
+            assert_eq!(status.err().as_deref(), Some("frontend failed"), "{name}");
+        }
+    }
+}
+
+/// Wraps a scheduler (as the `Scheduler` docs allow) and meters every group it
+/// starts, which takes a while.
+struct MeteringScheduler<'a>(&'a dyn Scheduler<Types>);
+
+impl Scheduler<Types> for MeteringScheduler<'_> {
+    fn make_task_context(&self, context: ()) -> TaskContext<Types> {
+        self.0.make_task_context(context)
+    }
+    fn schedule_task_group(
+        &self,
+        group: TaskGroup<Types>,
+        task_ctx: TaskContext<Types>,
+    ) -> TaskGroupHandle<Types> {
+        let handle = self.0.schedule_task_group(group, task_ctx);
+        thread::sleep(Duration::from_millis(30)); // writing a metrics record, say
+        handle
+    }
+    fn is_worker_thread(&self) -> bool {
+        self.0.is_worker_thread()
+    }
+}
+
+// The same with a small group, on a scheduler a wrapper slows down.
+#[test]
+fn run_pipeline_on_a_slow_wrapper_reports_the_root_cause() {
+    for (name, scheduler) in all_schedulers() {
+        let exec = compile(&hang_up_pipeline(2), 1).expect("valid pipeline");
+        let status = with_timeout(name, move || {
+            let metered = MeteringScheduler(scheduler.as_scheduler());
+            run_pipeline(&metered, &exec, &metered.make_task_context(()))
+        });
+        assert_eq!(status.err().as_deref(), Some("frontend failed"), "{name}");
     }
 }
 

@@ -108,10 +108,12 @@ impl<T: ScheduleTypes> TaskGroupHandle<T> {
         Canceller(Weak::clone(&self.core))
     }
 
-    /// Calls `watcher` once the group completes (at once if it has), with whether it
-    /// finished: `Ok(TaskStatus::Finished)`.
-    pub(crate) fn on_complete(&self, watcher: impl FnOnce(bool) + Send + 'static) {
-        self.completion.watch(Box::new(watcher));
+    /// Calls `watcher` once the group is known not to finish: the moment one of its
+    /// tasks fails (while its other task instances may still run), or when it
+    /// completes without finishing otherwise, such as `Cancelled`; at once if that
+    /// happened already. Never called if the group finishes.
+    pub(crate) fn on_failure(&self, watcher: impl FnOnce() + Send + 'static) {
+        self.completion.watch_failure(Box::new(watcher));
     }
 }
 
@@ -140,14 +142,15 @@ impl<T: ScheduleTypes> Drop for TaskGroupHandle<T> {
     }
 }
 
-type Watcher = Box<dyn FnOnce(bool) + Send>;
+type FailureWatcher = Box<dyn FnOnce() + Send>;
 
 struct Completion<T: ScheduleTypes> {
     result: Mutex<Option<BpResult<TaskStatus, T>>>,
     done: Condvar,
-    /// Called on completion with whether the group finished. Once it has completed,
-    /// holds that flag instead, for watchers that come later.
-    watchers: Mutex<Result<Vec<Watcher>, bool>>,
+    /// Called once the group is known not to finish (see
+    /// [`TaskGroupHandle::on_failure`]). Once that is known, holds whether the group
+    /// failed instead, for watchers that come later.
+    failure_watchers: Mutex<Result<Vec<FailureWatcher>, bool>>,
 }
 
 impl<T: ScheduleTypes> Completion<T> {
@@ -155,7 +158,7 @@ impl<T: ScheduleTypes> Completion<T> {
         Self {
             result: Mutex::new(None),
             done: Condvar::new(),
-            watchers: Mutex::new(Ok(Vec::new())),
+            failure_watchers: Mutex::new(Ok(Vec::new())),
         }
     }
 
@@ -169,24 +172,47 @@ impl<T: ScheduleTypes> Completion<T> {
             *slot = Some(result);
             self.done.notify_all();
         }
-        let watchers = std::mem::replace(
-            &mut *self.watchers.lock().expect("watchers mutex poisoned"),
-            Err(finished),
-        );
-        for watcher in watchers.unwrap_or_default() {
-            watcher(finished);
+        self.settle(!finished);
+    }
+
+    /// A task of the group failed: the group will not finish.
+    fn task_failed(&self) {
+        self.settle(true);
+    }
+
+    /// Records whether the group failed, the first time only, and calls the failure
+    /// watchers if it did.
+    fn settle(&self, failed: bool) {
+        let watchers = {
+            let mut state = self
+                .failure_watchers
+                .lock()
+                .expect("failure watchers mutex poisoned");
+            if state.is_err() {
+                return;
+            }
+            std::mem::replace(&mut *state, Err(failed))
+        };
+        // A finished group drops its watchers here, outside the lock.
+        if failed {
+            for watcher in watchers.unwrap_or_default() {
+                watcher();
+            }
         }
     }
 
-    fn watch(&self, watcher: Watcher) {
-        let mut watchers = self.watchers.lock().expect("watchers mutex poisoned");
-        match &mut *watchers {
+    fn watch_failure(&self, watcher: FailureWatcher) {
+        let mut state = self
+            .failure_watchers
+            .lock()
+            .expect("failure watchers mutex poisoned");
+        match &mut *state {
             Ok(pending) => pending.push(watcher),
-            Err(finished) => {
-                let finished = *finished;
-                drop(watchers);
-                watcher(finished);
+            Err(true) => {
+                drop(state);
+                watcher();
             }
+            Err(false) => {}
         }
     }
 
@@ -456,13 +482,15 @@ impl<T: ScheduleTypes> GroupCore<T> {
                 if result.is_err() {
                     // Steps already running when the group is cancelled may still fail,
                     // often because of the first failure; report the root cause.
-                    let _ = self.first_failed.compare_exchange(
-                        NO_TASK,
-                        task_id,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
+                    let first = self
+                        .first_failed
+                        .compare_exchange(NO_TASK, task_id, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok();
                     self.cancel();
+                    if first {
+                        // Now, not once the task instances still running end.
+                        self.completion.task_failed();
+                    }
                 }
                 self.results.lock().expect("results mutex poisoned")[task_id] = Some(result);
                 if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {

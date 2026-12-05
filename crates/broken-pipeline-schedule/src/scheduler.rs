@@ -19,6 +19,14 @@ use crate::traits::ScheduleTypes;
 ///    cancelled, else the continuation's result (`Finished` without one).
 ///
 /// [`Scheduler::schedule_and_wait`] does all three.
+///
+/// Only this crate's schedulers can build a [`TaskGroupHandle`]: it has no public
+/// constructor. The trait is there to choose among them at run time (as a
+/// `&dyn Scheduler<T>`) or to wrap one, for example to log or meter
+/// [`Scheduler::schedule_task_group`], passing on the handles the wrapped scheduler
+/// returns; a wrapper should forward [`Scheduler::is_worker_thread`] too. A scheduler
+/// on another runtime cannot implement it; it can run the same task groups by
+/// following the protocol [`crate::run_pipeline`] documents.
 pub trait Scheduler<T: ScheduleTypes> {
     /// Creates a task context whose resumers and awaiters this scheduler understands.
     fn make_task_context(&self, context: T::Context) -> TaskContext<T>;
@@ -33,6 +41,18 @@ pub trait Scheduler<T: ScheduleTypes> {
     /// Waits for a group scheduled by this scheduler and returns its result.
     fn wait_task_group(&self, handle: TaskGroupHandle<T>) -> BpResult<TaskStatus, T> {
         handle.wait()
+    }
+
+    /// Whether the calling thread is a worker that groups this scheduler runs may need.
+    ///
+    /// Waiting for a group from such a thread could deadlock, so [`crate::run_pipeline`]
+    /// refuses to start from one and returns
+    /// [`crate::ScheduleError::WaitFromPoolWorker`] ([`TaskGroupHandle::wait`] makes
+    /// the same check for its own group). `false` unless overridden: of this crate's
+    /// schedulers, only [`crate::AsyncDualPoolScheduler`] shares its workers between
+    /// groups.
+    fn is_worker_thread(&self) -> bool {
+        false
     }
 
     /// Schedules `group` with a fresh task context and waits for it.

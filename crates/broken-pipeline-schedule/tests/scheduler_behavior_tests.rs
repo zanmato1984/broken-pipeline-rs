@@ -1658,6 +1658,88 @@ fn run_pipeline_reports_a_backend_failure_over_the_backend_it_cancelled() {
     }
 }
 
+/// Lane 0 fails (the root cause) while lane 1 is in a long step.
+struct FailsOnLaneZero {
+    failing: Arc<AtomicBool>,
+}
+
+impl PipeOperator<Types> for FailsOnLaneZero {
+    fn name(&self) -> &str {
+        "FailsOnLaneZero"
+    }
+    fn pipe(
+        &self,
+        _: &TaskContext<Types>,
+        lane: ThreadId,
+        input: Option<i64>,
+    ) -> Result<OpOutput<i64>> {
+        if lane == 0 {
+            thread::sleep(Duration::from_millis(20));
+            self.failing.store(true, Ordering::SeqCst); // the query is failing
+            return Err("root cause".to_string());
+        }
+        thread::sleep(Duration::from_millis(200));
+        Ok(input.map_or(OpOutput::PipeSinkNeedsMore, OpOutput::PipeEven))
+    }
+}
+
+/// Discards batches; its backend fails a moment after it sees the query failing.
+struct WatchfulSink {
+    failing: Arc<AtomicBool>,
+}
+
+impl SinkOperator<Types> for WatchfulSink {
+    fn name(&self) -> &str {
+        "WatchfulSink"
+    }
+    fn sink(&self, _: &TaskContext<Types>, _: ThreadId, _: Option<i64>) -> Result<OpOutput<i64>> {
+        Ok(OpOutput::PipeSinkNeedsMore)
+    }
+    fn backend(&self) -> Option<TaskGroup<Types>> {
+        let failing = Arc::clone(&self.failing);
+        let task = Task::with_hint(
+            "Watch",
+            move |_, _| {
+                if failing.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(20));
+                    return Err("caused by the root cause".to_string());
+                }
+                thread::sleep(Duration::from_millis(1));
+                Ok(TaskStatus::Continue)
+            },
+            TaskHint::io(),
+        );
+        Some(TaskGroup::new("Watch", task, 1))
+    }
+}
+
+// The stage fails first, but its group ends only once lane 1 is through its long
+// step; the sink's backend fails because of it and its group ends long before. The run
+// must report the stage's error, the first to occur, not the one it caused.
+#[test]
+fn run_pipeline_reports_the_root_cause_not_a_failure_it_caused() {
+    for (name, scheduler) in all_schedulers() {
+        let failing = Arc::new(AtomicBool::new(false));
+        let source: SharedSourceOp<Types> = Arc::new(RangeSource {
+            per_lane: 3,
+            next: (0..2).map(|_| AtomicI64::new(0)).collect(),
+        });
+        let pipe = Arc::new(FailsOnLaneZero {
+            failing: Arc::clone(&failing),
+        });
+        let pipeline = Pipeline::<Types>::new(
+            "RootCause",
+            vec![PipelineChannel::new(source, vec![pipe])],
+            Arc::new(WatchfulSink { failing }),
+        );
+        let exec = compile(&pipeline, 2).expect("valid pipeline");
+        let status = with_timeout(name, move || {
+            run_pipeline(scheduler.as_scheduler(), &exec, &scheduler.ctx())
+        });
+        assert_eq!(status.err().as_deref(), Some("root cause"), "{name}");
+    }
+}
+
 // Both sides of a join, say: two runs on two threads share one token.
 #[test]
 fn one_token_cancels_every_run_using_it() {
@@ -1743,6 +1825,100 @@ fn a_pool_worker_waiting_for_its_own_pools_gets_an_error_not_a_deadlock() {
         scheduler.schedule_and_wait(outer, ())
     });
     assert_eq!(status.err(), Some(refused));
+}
+
+/// Wraps a scheduler (as the `Scheduler` docs allow) and counts the groups it starts.
+struct CountingScheduler {
+    inner: AsyncDualPoolScheduler<Types>,
+    scheduled: AtomicUsize,
+}
+
+impl Scheduler<Types> for CountingScheduler {
+    fn make_task_context(&self, context: ()) -> TaskContext<Types> {
+        self.inner.make_task_context(context)
+    }
+    fn schedule_task_group(
+        &self,
+        group: TaskGroup<Types>,
+        task_ctx: TaskContext<Types>,
+    ) -> TaskGroupHandle<Types> {
+        self.scheduled.fetch_add(1, Ordering::SeqCst);
+        self.inner.schedule_task_group(group, task_ctx)
+    }
+    fn is_worker_thread(&self) -> bool {
+        self.inner.is_worker_thread()
+    }
+}
+
+/// Discards batches; its backend counts its steps.
+struct CountedBackendSink {
+    steps: Arc<AtomicUsize>,
+}
+
+impl SinkOperator<Types> for CountedBackendSink {
+    fn name(&self) -> &str {
+        "CountedBackendSink"
+    }
+    fn sink(&self, _: &TaskContext<Types>, _: ThreadId, _: Option<i64>) -> Result<OpOutput<i64>> {
+        Ok(OpOutput::PipeSinkNeedsMore)
+    }
+    fn backend(&self) -> Option<TaskGroup<Types>> {
+        let steps = Arc::clone(&self.steps);
+        let task = Task::with_hint(
+            "Counted",
+            move |_, _| {
+                steps.fetch_add(1, Ordering::SeqCst);
+                Ok(TaskStatus::Finished)
+            },
+            TaskHint::io(),
+        );
+        Some(TaskGroup::new("Counted", task, 1))
+    }
+}
+
+// run_pipeline on a worker of its own scheduler could only fail once it waits, and
+// then could not wait for the backends it started either: one might still run after
+// it returned. It refuses before starting anything instead.
+#[test]
+fn run_pipeline_on_a_worker_of_its_scheduler_starts_nothing() {
+    let scheduler = Arc::new(CountingScheduler {
+        inner: AsyncDualPoolScheduler::<Types>::new(2, 2),
+        scheduled: AtomicUsize::new(0),
+    });
+    let (calls, steps) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let pipeline = Pipeline::<Types>::new(
+        "Nested",
+        vec![PipelineChannel::new(
+            Arc::new(StuckSource {
+                calls: Arc::clone(&calls),
+            }),
+            vec![],
+        )],
+        Arc::new(CountedBackendSink {
+            steps: Arc::clone(&steps),
+        }),
+    );
+    let exec = compile(&pipeline, 1).expect("valid pipeline");
+    let inner = Arc::clone(&scheduler);
+    let outer = TaskGroup::new(
+        "Outer",
+        Task::new("Outer", move |_, _| {
+            run_pipeline(&*inner, &exec, &inner.make_task_context(()))
+        }),
+        1,
+    );
+    let (status, started) = with_timeout("async_dual_pool", move || {
+        let status = scheduler.inner.schedule_and_wait(outer, ());
+        (status, scheduler.scheduled.load(Ordering::SeqCst))
+    });
+    assert_eq!(
+        status.err(),
+        Some(ScheduleError::WaitFromPoolWorker.to_string())
+    );
+    assert_eq!(started, 0, "groups started");
+    thread::sleep(Duration::from_millis(50)); // a stray backend step would show by now
+    assert_eq!(steps.load(Ordering::SeqCst), 0, "backend steps");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "source calls");
 }
 
 // Other waits from a worker are fine: on another scheduler's pools, and on a

@@ -36,14 +36,6 @@ version; neither is published yet.
   moved fewer batches in total than one. The tagged context is now kept per lane and
   channel, and per-lane state is cache-padded: time per batch of a lane stays flat
   from 1 to 8 lanes (`benches/lane_scaling.rs`).
-- `run_pipeline` reported the failed backend that started first, not the one that
-  failed first: when a backend failed because another one had, the first failure
-  was masked. It now reports the first group to fail.
-- One `CancellationToken` shared by concurrent runs (both sides of a join) stopped
-  only one of them. It now stops every run using it.
-- A task of an `AsyncDualPoolScheduler` that waited for another group of the same
-  scheduler could deadlock once every worker waited. Such a wait now returns
-  `ScheduleError::WaitFromPoolWorker` (and cancels the group) instead of blocking.
 
 ### Changed
 
@@ -65,12 +57,19 @@ version; neither is published yet.
 ### Added
 
 - `Scheduler` trait implemented by all four schedulers, and
-  `TaskGroupHandle::cancel`.
+  `TaskGroupHandle::cancel`. Only these schedulers create handles: the trait is for
+  choosing among them or wrapping one.
 - `run_pipeline` runs a whole compiled pipeline: every stage, and the frontends and
-  backends of its sources and sink, in order. A backend that fails cancels the group
-  running at the time; the backends still running are cancelled and waited for
-  before it returns. `run_pipeline_with` and `CancellationToken` stop a run from
-  another thread.
+  backends of its sources and sink, in order. It reports the first failure to occur,
+  recorded the moment a task fails: a failure that one causes is not reported instead,
+  even if its group ends sooner. A backend that fails cancels the group running at the
+  time; the backends still running are cancelled and waited for before it returns.
+  `run_pipeline_with` and `CancellationToken` stop a run from another thread; one
+  token stops every run using it (both sides of a join, say).
+- A task of an `AsyncDualPoolScheduler` that waits for another group of the same
+  scheduler gets `ScheduleError::WaitFromPoolWorker` instead of deadlocking once
+  every worker waits; `run_pipeline` called there returns it before starting anything
+  (`Scheduler::is_worker_thread`).
 - `TaskHint::cpu()` and `TaskHint::io()`; `Display` for `TaskStatus`; `Debug` for
   every public type.
 - API documentation for every public item, a runnable crate-level example, the

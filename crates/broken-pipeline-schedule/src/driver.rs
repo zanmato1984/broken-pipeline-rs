@@ -6,7 +6,7 @@ use broken_pipeline::{BpResult, PipelineExec, TaskContext, TaskGroup, TaskStatus
 
 use crate::group::{Canceller, TaskGroupHandle};
 use crate::scheduler::Scheduler;
-use crate::traits::ScheduleTypes;
+use crate::traits::{ScheduleError, ScheduleTypes};
 
 /// Runs every task group of a compiled pipeline on `scheduler`, in the order the
 /// protocol prescribes:
@@ -18,9 +18,12 @@ use crate::traits::ScheduleTypes;
 /// 3. The sink's frontends run one after another.
 /// 4. The sink's backend is waited for.
 ///
-/// Returns `Finished` once every group has finished. Otherwise it stops once a group
-/// fails or ends otherwise (for example `Cancelled`), and returns the result of the
-/// first group to do so. A backend that fails while other groups run cancels the group
+/// Returns `Finished` once every group has finished. Otherwise it stops at the first
+/// failure to occur and returns the result of the group it occurred in: the first task
+/// of any group to fail, or a group ending without finishing otherwise (for example
+/// `Cancelled`), whichever comes first. A failure that follows it, often caused by it
+/// (a backend that sees the query failing, say), is not reported in its place, even if
+/// its group ends first. A backend that fails while other groups run cancels the group
 /// being waited for at the time (which may be blocked on the data that backend was to
 /// deliver); the backend's result is returned, not that of the group it cancelled.
 /// Either way, the backends still running are cancelled and waited for before
@@ -29,6 +32,11 @@ use crate::traits::ScheduleTypes;
 /// Backends must end on their own: `run_pipeline` waits for every backend before it
 /// returns `Finished`, so a backend written as a service that runs until cancelled
 /// keeps a successful run from returning. (A failing or cancelled run cancels it.)
+///
+/// Called from a worker thread of `scheduler` (a task of an
+/// [`crate::AsyncDualPoolScheduler`] running a pipeline on the same scheduler), it
+/// would hold a worker the run's groups may need. It starts nothing then and returns
+/// [`ScheduleError::WaitFromPoolWorker`] (see [`Scheduler::is_worker_thread`]).
 ///
 /// A host that needs a different policy (overlapping stages, its own error handling)
 /// can follow the same order with [`Scheduler::schedule_task_group`]. To cancel a run
@@ -59,6 +67,9 @@ where
     T: ScheduleTypes,
     S: Scheduler<T> + ?Sized,
 {
+    if scheduler.is_worker_thread() {
+        return Err(T::from_schedule_error(ScheduleError::WaitFromPoolWorker));
+    }
     if cancel.is_cancelled() {
         return Ok(TaskStatus::Cancelled);
     }
@@ -170,11 +181,12 @@ impl CancellationToken {
 /// Identifies a group of one run: its backends and the groups it waits for.
 type GroupId = usize;
 
-/// The first group of the run to end without finishing, and the group to cancel when
-/// a backend does.
+/// The group of the run's first failure, and the group to cancel when a backend fails.
 struct Watch<T: ScheduleTypes> {
-    /// Recorded when the group completes, so a group the run cancels because another
-    /// one failed is recorded after it, and never reported in its place.
+    /// Recorded the moment a task of the group fails (not once its other task instances
+    /// end), or when it ends without finishing otherwise. A failure caused by an
+    /// earlier one is thus recorded after it, even if its group ends first, and so is
+    /// a group the run cancels because another one failed.
     first_failure: Option<GroupId>,
     current: Option<Canceller<T>>,
 }
@@ -210,17 +222,14 @@ impl<T: ScheduleTypes> Run<T> {
         self.backends.len()
     }
 
-    /// Records, once `handle`'s group completes, whether it is the run's first group to
-    /// end without finishing; a backend that does so cancels the group the run waits
-    /// for. Returns the group's id.
+    /// Records the group's failure, once it is known, as the run's first failure unless
+    /// one was recorded already; a backend's failure also cancels the group the run
+    /// waits for. Returns the group's id.
     fn watch(&mut self, handle: &TaskGroupHandle<T>, backend: bool) -> GroupId {
         let id = self.next_group;
         self.next_group += 1;
         let watch = Arc::clone(&self.watch);
-        handle.on_complete(move |finished| {
-            if finished {
-                return;
-            }
+        handle.on_failure(move || {
             let current = {
                 let mut watch = watch.lock().expect("watch mutex poisoned");
                 watch.first_failure.get_or_insert(id);
@@ -271,9 +280,9 @@ impl<T: ScheduleTypes> Run<T> {
     }
 
     /// What the run returns if it stops after group `id` ended with `status`: the
-    /// result of the first group to end without finishing if that was a backend still
-    /// unwaited for, else `status` if the group did not finish, else `Cancelled` if the
-    /// token was cancelled.
+    /// result of the group of the first failure if that was a backend still unwaited
+    /// for, else `status` if the group did not finish, else `Cancelled` if the token was
+    /// cancelled.
     fn check(
         &mut self,
         id: GroupId,
@@ -286,7 +295,8 @@ impl<T: ScheduleTypes> Run<T> {
             .first_failure;
         if let Some(failed) = first_failure.filter(|&failed| failed != id) {
             if let Some(index) = self.backends.iter().position(|(id, _)| *id == failed) {
-                // Completed already: this does not block.
+                // Its other task instances may still run, but it cancelled them when it
+                // failed: this waits for their running steps at most.
                 return Some(self.backends.remove(index).1.wait());
             }
         }

@@ -30,8 +30,9 @@ use crate::traits::{ScheduleError, ScheduleTypes};
 /// A task must not wait for another group of the same scheduler (with
 /// [`TaskGroupHandle::wait`], [`Scheduler::schedule_and_wait`] or
 /// [`crate::run_pipeline`]): the waiting task would hold a worker the other group may
-/// need. Such a wait returns [`ScheduleError::WaitFromPoolWorker`] instead of blocking.
-/// Have the task return `Blocked` on a resumer that the other group resumes instead.
+/// need. Such a wait returns [`ScheduleError::WaitFromPoolWorker`] instead of blocking,
+/// and `run_pipeline` returns it before it starts anything. Have the task return
+/// `Blocked` on a resumer that the other group resumes instead.
 pub struct AsyncDualPoolScheduler<T: ScheduleTypes> {
     pools: Result<Arc<DualPools>, ScheduleError>,
     record_statuses: bool,
@@ -169,5 +170,12 @@ impl<T: ScheduleTypes> Scheduler<T> for AsyncDualPoolScheduler<T> {
                 core.handle()
             }
         }
+    }
+
+    /// Whether the calling thread is one of the scheduler's CPU or IO workers.
+    fn is_worker_thread(&self) -> bool {
+        self.pools
+            .as_ref()
+            .is_ok_and(|pools| pools.is_current_worker())
     }
 }

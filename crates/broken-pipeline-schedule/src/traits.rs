@@ -69,7 +69,8 @@ pub enum ScheduleError {
         reason: String,
     },
     /// A worker thread of a pool-based scheduler waited for a group that the same pools
-    /// run, which could deadlock; the group was cancelled instead.
+    /// run, which could deadlock. The group was cancelled instead (or, for
+    /// [`crate::run_pipeline`], nothing was started).
     WaitFromPoolWorker,
 }
 
@@ -106,7 +107,7 @@ impl fmt::Display for ScheduleError {
             Self::WaitFromPoolWorker => write!(
                 f,
                 "a pool worker waited for a task group of its own pools (it could \
-                 deadlock); the group was cancelled"
+                 deadlock); the wait was refused"
             ),
         }
     }

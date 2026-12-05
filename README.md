@@ -41,10 +41,12 @@ It keeps the same layering as the C++ tree:
     | `SequentialCoroScheduler` | one per group | ignored | re-queued by the resumer callback |
     | `NaiveParallelScheduler` | one per task instance | ignored | thread parks until woken |
 
-    All four implement the `Scheduler` trait. No scheduler polls. A failing task
-    cancels its group: sibling task instances, including those blocked on an awaiter,
-    are woken and report `Cancelled`. `TaskGroupHandle::cancel` does the same on
-    request, and task panics are reported as errors instead of hanging the group.
+    All four implement the `Scheduler` trait (only they can create its
+    `TaskGroupHandle`s; a host chooses among them or wraps one). No scheduler polls.
+    A failing task cancels its group: sibling task instances, including those blocked
+    on an awaiter, are woken and report `Cancelled`. `TaskGroupHandle::cancel` does
+    the same on request, and task panics are reported as errors instead of hanging the
+    group.
   - `run_pipeline` runs a whole compiled pipeline on any of them
 
 ## Quick start
@@ -66,8 +68,10 @@ assert!(status.is_finished());
 backends start, their frontends run, then the stage's `dop` task instances drive every
 channel into the sink), then the sink's frontends (for example building a hash table
 from what the sink ingested), and finally waits for the backends. It stops at the
-first group that fails and reports the first failure to occur; a backend that fails
-while a stage runs cancels that stage (which may be waiting for the backend's data).
+first failure to occur and reports it: the first task to fail, at the moment it fails,
+so a failure it causes elsewhere is not reported instead even if that group ends
+sooner. A backend that fails while a stage runs cancels that stage (which may be
+waiting for the backend's data).
 Before returning, it cancels the backends still running and waits for them. Backends
 must therefore end on their own: one written as a service that runs until cancelled
 keeps a successful run from returning. `run_pipeline_with` takes a
@@ -75,7 +79,8 @@ keeps a successful run from returning. `run_pipeline_with` takes a
 `LIMIT`); one token may stop several runs, such as both sides of a join. A task must
 not wait for a group of the `AsyncDualPoolScheduler` that runs it (it would hold a
 worker that group may need); such a wait returns `ScheduleError::WaitFromPoolWorker`
-instead of deadlocking. A host that wants another policy can schedule the same task groups itself
+instead of deadlocking, and `run_pipeline` called there returns it before starting
+anything. A host that wants another policy can schedule the same task groups itself
 (`PipelineExec::sink`, `Pipelinexe::source_execs`, `Pipelinexe::pipe_exec`).
 
 A complete, runnable example (operators included) is in the `broken-pipeline` crate

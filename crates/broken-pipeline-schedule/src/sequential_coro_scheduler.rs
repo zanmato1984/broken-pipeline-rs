@@ -3,12 +3,12 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use broken_pipeline::{BpResult, SharedAwaiter, SharedResumer, TaskContext, TaskGroup, TaskStatus};
+use broken_pipeline::{SharedAwaiter, SharedResumer, TaskContext, TaskGroup};
 
-use crate::async_dual_pool_scheduler::on_ready;
 use crate::detail::{SingleThreadAwaiter, SingleThreadResumer};
-use crate::group::{AsyncGroup, Executor, GroupCore, Lane, TaskGroupHandle};
+use crate::group::{on_ready, AsyncGroup, Executor, GroupCore, Lane, TaskGroupHandle};
 use crate::pool::{Job, WorkerPool};
+use crate::scheduler::Scheduler;
 use crate::traits::ScheduleTypes;
 
 /// Runs all task instances of a group on one driver thread, round-robin.
@@ -18,19 +18,21 @@ use crate::traits::ScheduleTypes;
 /// make progress. `Blocked` parks the task on a [`SingleThreadAwaiter`]; the driver
 /// thread sleeps while nothing is ready. Useful for tests and debugging because task
 /// steps never overlap.
-#[derive(Clone)]
-pub struct SequentialCoroScheduler<T: ScheduleTypes>
-where
-    T::Error: Send + 'static,
-{
+pub struct SequentialCoroScheduler<T: ScheduleTypes> {
     record_statuses: bool,
     _marker: PhantomData<fn() -> T>,
 }
 
-impl<T: ScheduleTypes> Default for SequentialCoroScheduler<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> Clone for SequentialCoroScheduler<T> {
+    fn clone(&self) -> Self {
+        Self {
+            record_statuses: self.record_statuses,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T: ScheduleTypes> Default for SequentialCoroScheduler<T> {
     fn default() -> Self {
         Self {
             record_statuses: false,
@@ -53,19 +55,18 @@ impl Executor for DriverThread {
     }
 }
 
-impl<T: ScheduleTypes> SequentialCoroScheduler<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> SequentialCoroScheduler<T> {
     /// Records every status returned by every task step, exposed through
     /// [`TaskGroupHandle::statuses`]. Intended for tests and debugging.
     pub fn with_status_log(mut self) -> Self {
         self.record_statuses = true;
         self
     }
+}
 
+impl<T: ScheduleTypes> Scheduler<T> for SequentialCoroScheduler<T> {
     /// Creates a task context whose resumers/awaiters this scheduler understands.
-    pub fn make_task_context(&self, context: T::Context) -> TaskContext<T> {
+    fn make_task_context(&self, context: T::Context) -> TaskContext<T> {
         TaskContext::new(
             context,
             Arc::new(|| Ok(Arc::new(SingleThreadResumer::default()) as SharedResumer)),
@@ -78,7 +79,7 @@ where
     }
 
     /// Starts the group's driver thread and returns immediately.
-    pub fn schedule_task_group(
+    fn schedule_task_group(
         &self,
         group: TaskGroup<T>,
         task_ctx: TaskContext<T>,
@@ -95,20 +96,5 @@ where
                 core.handle()
             }
         }
-    }
-
-    /// Waits for a group scheduled by this scheduler.
-    pub fn wait_task_group(&self, handle: TaskGroupHandle<T>) -> BpResult<TaskStatus, T> {
-        handle.wait()
-    }
-
-    /// Schedules `group` with a fresh task context and waits for it.
-    pub fn schedule_and_wait(
-        &self,
-        group: TaskGroup<T>,
-        context: T::Context,
-    ) -> BpResult<TaskStatus, T> {
-        let ctx = self.make_task_context(context);
-        self.wait_task_group(self.schedule_task_group(group, ctx))
     }
 }

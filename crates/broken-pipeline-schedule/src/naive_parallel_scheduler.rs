@@ -1,14 +1,14 @@
 //! One OS thread per task instance; blocked tasks park their thread.
 
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use broken_pipeline::{BpResult, SharedAwaiter, SharedResumer, TaskContext, TaskGroup, TaskStatus};
 
-use crate::detail::ready_counter::{downcast, NotifyingAwaiter};
 use crate::detail::{CallbackResumer, ConditionalAwaiter};
-use crate::group::{GroupCore, Next, Unit};
+use crate::group::{on_ready, GroupCore, Next, Unit, Wake};
+use crate::scheduler::Scheduler;
 use crate::traits::{ScheduleError, ScheduleTypes};
 
 pub use crate::group::TaskGroupHandle;
@@ -16,25 +16,28 @@ pub use crate::group::TaskGroupHandle;
 /// Minimal reference scheduler: every task instance gets its own OS thread.
 ///
 /// - `Continue` and `Yield` re-run the task immediately on the same thread.
-/// - `Blocked` parks the thread on a [`ConditionalAwaiter`] until a resumer fires.
+/// - `Blocked` parks the thread until the [`ConditionalAwaiter`] is ready or the group
+///   is cancelled.
 /// - The continuation runs on the thread of the last task instance to finish.
 ///
 /// Simple and predictable, but it uses `num_tasks` threads per group and ignores
 /// [`broken_pipeline::TaskHint`]. Prefer [`crate::AsyncDualPoolScheduler`] for
 /// production use.
-#[derive(Clone)]
-pub struct NaiveParallelScheduler<T: ScheduleTypes>
-where
-    T::Error: Send + 'static,
-{
+pub struct NaiveParallelScheduler<T: ScheduleTypes> {
     record_statuses: bool,
     _marker: PhantomData<fn() -> T>,
 }
 
-impl<T: ScheduleTypes> Default for NaiveParallelScheduler<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> Clone for NaiveParallelScheduler<T> {
+    fn clone(&self) -> Self {
+        Self {
+            record_statuses: self.record_statuses,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T: ScheduleTypes> Default for NaiveParallelScheduler<T> {
     fn default() -> Self {
         Self {
             record_statuses: false,
@@ -43,19 +46,17 @@ where
     }
 }
 
-impl<T: ScheduleTypes> NaiveParallelScheduler<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> NaiveParallelScheduler<T> {
     /// Records every status returned by every task step, exposed through
     /// [`TaskGroupHandle::statuses`]. Intended for tests and debugging.
     pub fn with_status_log(mut self) -> Self {
         self.record_statuses = true;
         self
     }
+}
 
-    /// Creates a task context whose resumers/awaiters this scheduler understands.
-    pub fn make_task_context(&self, context: T::Context) -> TaskContext<T> {
+impl<T: ScheduleTypes> Scheduler<T> for NaiveParallelScheduler<T> {
+    fn make_task_context(&self, context: T::Context) -> TaskContext<T> {
         TaskContext::new(
             context,
             Arc::new(|| Ok(Arc::new(CallbackResumer::default()) as SharedResumer)),
@@ -67,66 +68,48 @@ where
         )
     }
 
-    /// Starts every task instance of `group` and returns immediately.
-    pub fn schedule_task_group(
+    fn schedule_task_group(
         &self,
         group: TaskGroup<T>,
         task_ctx: TaskContext<T>,
     ) -> TaskGroupHandle<T> {
         let core = GroupCore::new(group, task_ctx, self.record_statuses);
         let handle = core.handle();
-        match core.start() {
-            Next::Pending => {
-                for task_id in 0..core.num_tasks() {
-                    let core_for_thread = Arc::clone(&core);
-                    let spawned = thread::Builder::new()
-                        .name(format!("bp-naive-{task_id}"))
-                        .spawn(move || run_unit_blocking(&core_for_thread, Unit::Task(task_id)));
-                    if let Err(error) = spawned {
-                        core.fail(ScheduleError::ThreadSpawnFailed {
-                            reason: error.to_string(),
-                        });
-                        break;
-                    }
-                }
+        let units: Vec<Unit> = match core.start() {
+            Next::Pending => (0..core.num_tasks()).map(Unit::Task).collect(),
+            Next::RunContinuation => vec![Unit::Continuation],
+            Next::Done => Vec::new(),
+        };
+        for unit in units {
+            let name = match unit {
+                Unit::Task(task_id) => format!("bp-naive-{task_id}"),
+                Unit::Continuation => "bp-naive-cont".to_string(),
+            };
+            let core_for_thread = Arc::clone(&core);
+            let spawned = thread::Builder::new()
+                .name(name)
+                .spawn(move || run_unit_blocking(&core_for_thread, unit));
+            if let Err(error) = spawned {
+                core.fail(ScheduleError::ThreadSpawnFailed {
+                    reason: error.to_string(),
+                });
+                break;
             }
-            Next::RunContinuation => {
-                thread::spawn(move || run_unit_blocking(&core, Unit::Continuation));
-            }
-            Next::Done => {}
         }
         handle
-    }
-
-    /// Waits for a group scheduled by this scheduler.
-    pub fn wait_task_group(&self, handle: TaskGroupHandle<T>) -> BpResult<TaskStatus, T> {
-        handle.wait()
-    }
-
-    /// Schedules `group` with a fresh task context and waits for it.
-    pub fn schedule_and_wait(
-        &self,
-        group: TaskGroup<T>,
-        context: T::Context,
-    ) -> BpResult<TaskStatus, T> {
-        let ctx = self.make_task_context(context);
-        self.wait_task_group(self.schedule_task_group(group, ctx))
     }
 }
 
 /// Drives `unit` to completion on the current thread, then (if this was the last task)
 /// the continuation.
-fn run_unit_blocking<T: ScheduleTypes>(core: &GroupCore<T>, mut unit: Unit)
-where
-    T::Error: Send + 'static,
-{
+fn run_unit_blocking<T: ScheduleTypes>(core: &Arc<GroupCore<T>>, mut unit: Unit) {
     loop {
         let result = loop {
             match core.run_unit(unit) {
                 Ok(TaskStatus::Continue) | Ok(TaskStatus::Yield) => {}
                 Ok(TaskStatus::Blocked(awaiter)) => {
-                    if let Err(error) = block_on::<ConditionalAwaiter>(&awaiter) {
-                        break Err(T::from_schedule_error(error));
+                    if let Err(error) = park_thread(core, unit, awaiter) {
+                        break Err(error);
                     }
                 }
                 terminal => break terminal,
@@ -139,7 +122,47 @@ where
     }
 }
 
-pub(crate) fn block_on<A: NotifyingAwaiter>(awaiter: &SharedAwaiter) -> Result<(), ScheduleError> {
-    downcast::<A>(awaiter)?.block();
+/// Blocks the current thread until `awaiter` is ready or the group is cancelled.
+fn park_thread<T: ScheduleTypes>(
+    core: &Arc<GroupCore<T>>,
+    unit: Unit,
+    awaiter: SharedAwaiter,
+) -> BpResult<(), T> {
+    let signal = Arc::new(Signal::default());
+    let wake: Wake = {
+        let signal = Arc::clone(&signal);
+        Box::new(move || signal.set())
+    };
+    if core.park(unit, Arc::clone(&awaiter), wake).is_err() {
+        // Already cancelled: the next step reports it.
+        return Ok(());
+    }
+    if let Err(error) = on_ready::<ConditionalAwaiter, T>(&awaiter, core.ready_callback(unit)) {
+        if core.unpark(unit).is_some() {
+            return Err(error);
+        }
+    }
+    signal.wait();
     Ok(())
+}
+
+/// One-shot flag a thread can sleep on.
+#[derive(Default)]
+struct Signal {
+    set: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Signal {
+    fn set(&self) {
+        *self.set.lock().expect("signal mutex poisoned") = true;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut set = self.set.lock().expect("signal mutex poisoned");
+        while !*set {
+            set = self.changed.wait(set).expect("signal mutex poisoned");
+        }
+    }
 }

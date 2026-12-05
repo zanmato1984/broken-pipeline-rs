@@ -3,12 +3,12 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use broken_pipeline::{BpResult, SharedAwaiter, SharedResumer, TaskContext, TaskGroup, TaskStatus};
+use broken_pipeline::{SharedAwaiter, SharedResumer, TaskContext, TaskGroup};
 
-use crate::detail::ready_counter::{downcast, NotifyingAwaiter};
-use crate::detail::{CallbackResumer, FutureAwaiter, ReadyCallback};
-use crate::group::{AsyncGroup, Executor, GroupCore, Lane, TaskGroupHandle};
+use crate::detail::{CallbackResumer, FutureAwaiter};
+use crate::group::{on_ready, AsyncGroup, Executor, GroupCore, Lane, TaskGroupHandle};
 use crate::pool::{Job, WorkerPool};
+use crate::scheduler::Scheduler;
 use crate::traits::{ScheduleError, ScheduleTypes};
 
 /// Production scheduler with a CPU pool and an IO pool.
@@ -25,19 +25,13 @@ use crate::traits::{ScheduleError, ScheduleTypes};
 ///
 /// The pools are shared by every clone of the scheduler and stay alive while any
 /// scheduled group is still running.
-pub struct AsyncDualPoolScheduler<T: ScheduleTypes>
-where
-    T::Error: Send + 'static,
-{
+pub struct AsyncDualPoolScheduler<T: ScheduleTypes> {
     pools: Result<Arc<DualPools>, ScheduleError>,
     record_statuses: bool,
     _marker: PhantomData<fn() -> T>,
 }
 
-impl<T: ScheduleTypes> Clone for AsyncDualPoolScheduler<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> Clone for AsyncDualPoolScheduler<T> {
     fn clone(&self) -> Self {
         Self {
             pools: self.pools.clone(),
@@ -47,10 +41,7 @@ where
     }
 }
 
-impl<T: ScheduleTypes> std::fmt::Debug for AsyncDualPoolScheduler<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> std::fmt::Debug for AsyncDualPoolScheduler<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AsyncDualPoolScheduler")
             .field("cpu_threads", &self.cpu_threads())
@@ -77,20 +68,14 @@ impl Executor for DualPools {
     }
 }
 
-impl<T: ScheduleTypes> Default for AsyncDualPoolScheduler<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> Default for AsyncDualPoolScheduler<T> {
     /// Four CPU threads and two IO threads.
     fn default() -> Self {
         Self::new(4, 2)
     }
 }
 
-impl<T: ScheduleTypes> AsyncDualPoolScheduler<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> AsyncDualPoolScheduler<T> {
     /// Creates a scheduler with `cpu_threads` CPU workers and `io_threads` IO workers
     /// (each at least one). Thread names are `bp-cpu-<n>` and `bp-io-<n>`.
     ///
@@ -124,9 +109,11 @@ where
         self.record_statuses = true;
         self
     }
+}
 
+impl<T: ScheduleTypes> Scheduler<T> for AsyncDualPoolScheduler<T> {
     /// Creates a task context whose resumers/awaiters this scheduler understands.
-    pub fn make_task_context(&self, context: T::Context) -> TaskContext<T> {
+    fn make_task_context(&self, context: T::Context) -> TaskContext<T> {
         TaskContext::new(
             context,
             Arc::new(|| Ok(Arc::new(CallbackResumer::default()) as SharedResumer)),
@@ -139,7 +126,7 @@ where
     }
 
     /// Submits every task instance of `group` to the pools and returns immediately.
-    pub fn schedule_task_group(
+    fn schedule_task_group(
         &self,
         group: TaskGroup<T>,
         task_ctx: TaskContext<T>,
@@ -157,31 +144,4 @@ where
             }
         }
     }
-
-    /// Waits for a group scheduled by this scheduler.
-    pub fn wait_task_group(&self, handle: TaskGroupHandle<T>) -> BpResult<TaskStatus, T> {
-        handle.wait()
-    }
-
-    /// Schedules `group` with a fresh task context and waits for it.
-    pub fn schedule_and_wait(
-        &self,
-        group: TaskGroup<T>,
-        context: T::Context,
-    ) -> BpResult<TaskStatus, T> {
-        let ctx = self.make_task_context(context);
-        self.wait_task_group(self.schedule_task_group(group, ctx))
-    }
-}
-
-pub(crate) fn on_ready<A: NotifyingAwaiter, T: ScheduleTypes>(
-    awaiter: &SharedAwaiter,
-    callback: ReadyCallback,
-) -> BpResult<(), T>
-where
-    T::Error: Send + 'static,
-{
-    downcast::<A>(awaiter)
-        .map(|awaiter| awaiter.register(callback))
-        .map_err(T::from_schedule_error)
 }

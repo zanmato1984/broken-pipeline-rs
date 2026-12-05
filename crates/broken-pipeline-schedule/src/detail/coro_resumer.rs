@@ -20,6 +20,10 @@ impl CoroResumer {
     {
         self.inner.add_callback(callback);
     }
+
+    pub(crate) fn watch(&self, counter: &std::sync::Arc<super::ready_counter::ReadyCounter>) {
+        self.inner.watch(counter);
+    }
 }
 
 impl Resumer for CoroResumer {

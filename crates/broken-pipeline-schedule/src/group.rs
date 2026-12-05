@@ -3,33 +3,33 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use broken_pipeline::{
     BpResult, Continuation, SharedAwaiter, Task, TaskContext, TaskGroup, TaskHint, TaskHintType,
     TaskId, TaskStatus,
 };
 
+use crate::detail::ready_counter::{downcast, NotifyingAwaiter};
 use crate::detail::ReadyCallback;
 use crate::pool::Job;
 use crate::traits::{ScheduleError, ScheduleTypes};
 
 /// Handle to a scheduled task group.
 ///
-/// Obtained from a scheduler's `schedule_task_group`; pass it to the same scheduler's
-/// `wait_task_group` (or call [`TaskGroupHandle::wait`]) to get the group result.
-pub struct TaskGroupHandle<T: ScheduleTypes>
-where
-    T::Error: Send + 'static,
-{
+/// Obtained from [`crate::Scheduler::schedule_task_group`]; call
+/// [`TaskGroupHandle::wait`] (or the scheduler's `wait_task_group`) to get the group
+/// result.
+///
+/// Dropping a handle does not stop the group: it keeps running in the background. Use
+/// [`TaskGroupHandle::cancel`] to stop it.
+pub struct TaskGroupHandle<T: ScheduleTypes> {
     completion: Arc<Completion<T>>,
     logs: Arc<StatusLogs>,
+    core: Weak<GroupCore<T>>,
 }
 
-impl<T: ScheduleTypes> TaskGroupHandle<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> TaskGroupHandle<T> {
     /// Statuses returned so far by every task instance (in task-id order) followed by
     /// those returned by the continuation.
     ///
@@ -45,6 +45,19 @@ where
         self.completion.is_done()
     }
 
+    /// Cancels the group.
+    ///
+    /// Steps that are already running finish normally. Every later step, including
+    /// the next step of a task blocked on an awaiter (which is woken for it) and the
+    /// continuation, is reported as `Cancelled` without invoking the task, so
+    /// [`TaskGroupHandle::wait`] returns `Ok(TaskStatus::Cancelled)` unless a task
+    /// failed first. Has no effect on a group that already completed.
+    pub fn cancel(&self) {
+        if let Some(core) = self.core.upgrade() {
+            core.cancel();
+        }
+    }
+
     /// Blocks until the group completes and returns its result.
     ///
     /// The result is the first error in task-id order if any task failed, otherwise
@@ -55,18 +68,12 @@ where
     }
 }
 
-struct Completion<T: ScheduleTypes>
-where
-    T::Error: Send + 'static,
-{
+struct Completion<T: ScheduleTypes> {
     result: Mutex<Option<BpResult<TaskStatus, T>>>,
     done: Condvar,
 }
 
-impl<T: ScheduleTypes> Completion<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> Completion<T> {
     fn complete(&self, result: BpResult<TaskStatus, T>) {
         let mut slot = self.result.lock().expect("completion mutex poisoned");
         if slot.is_none() {
@@ -130,11 +137,19 @@ pub(crate) enum Next {
     Done,
 }
 
+/// Runs a parked unit again; see [`GroupCore::park`].
+pub(crate) type Wake = Box<dyn FnOnce() + Send + 'static>;
+
+/// A unit waiting for its awaiter.
+struct Parked {
+    /// Resumers only refer to their awaiter weakly, so the group keeps it alive while
+    /// the unit waits on it.
+    _awaiter: SharedAwaiter,
+    wake: Wake,
+}
+
 /// Scheduler-independent state of one scheduled task group.
-pub(crate) struct GroupCore<T: ScheduleTypes>
-where
-    T::Error: Send + 'static,
-{
+pub(crate) struct GroupCore<T: ScheduleTypes> {
     task: Task<T>,
     continuation: Option<Continuation<T>>,
     ctx: TaskContext<T>,
@@ -142,14 +157,15 @@ where
     results: Mutex<Vec<Option<BpResult<TaskStatus, T>>>>,
     remaining: AtomicUsize,
     cancelled: AtomicBool,
+    /// Units blocked on an awaiter, indexed by [`GroupCore::slot`]. Only written while
+    /// holding the lock together with `cancelled`, so a unit is either woken by its
+    /// awaiter or by cancellation, never both and never neither.
+    parked: Mutex<Vec<Option<Parked>>>,
     logs: Arc<StatusLogs>,
     completion: Arc<Completion<T>>,
 }
 
-impl<T: ScheduleTypes> GroupCore<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> GroupCore<T> {
     pub(crate) fn new(
         group: TaskGroup<T>,
         ctx: TaskContext<T>,
@@ -164,6 +180,7 @@ where
             results: Mutex::new((0..num_tasks).map(|_| None).collect()),
             remaining: AtomicUsize::new(num_tasks),
             cancelled: AtomicBool::new(false),
+            parked: Mutex::new((0..=num_tasks).map(|_| None).collect()),
             logs: Arc::new(StatusLogs {
                 enabled: record_statuses,
                 tasks: (0..num_tasks).map(|_| Mutex::new(Vec::new())).collect(),
@@ -176,10 +193,11 @@ where
         })
     }
 
-    pub(crate) fn handle(&self) -> TaskGroupHandle<T> {
+    pub(crate) fn handle(self: &Arc<Self>) -> TaskGroupHandle<T> {
         TaskGroupHandle {
             completion: Arc::clone(&self.completion),
             logs: Arc::clone(&self.logs),
+            core: Arc::downgrade(self),
         }
     }
 
@@ -190,8 +208,73 @@ where
     /// Completes the group immediately with an error (for example when the scheduler
     /// could not start its threads).
     pub(crate) fn fail(&self, error: ScheduleError) {
-        self.cancelled.store(true, Ordering::Release);
+        self.cancel();
         self.completion.complete(Err(T::from_schedule_error(error)));
+    }
+
+    /// Stops the group: every later step reports `Cancelled`, and parked units are
+    /// woken so that they take that step.
+    pub(crate) fn cancel(&self) {
+        let woken: Vec<Parked> = {
+            let mut parked = self.parked.lock().expect("parked mutex poisoned");
+            self.cancelled.store(true, Ordering::Release);
+            parked.iter_mut().filter_map(Option::take).collect()
+        };
+        for parked in woken {
+            (parked.wake)();
+        }
+    }
+
+    fn slot(&self, unit: Unit) -> usize {
+        match unit {
+            Unit::Task(task_id) => task_id,
+            Unit::Continuation => self.num_tasks,
+        }
+    }
+
+    /// Parks `unit`, which returned `Blocked(awaiter)`, until the awaiter is ready or
+    /// the group is cancelled; whichever happens first runs `wake`, exactly once.
+    ///
+    /// Callers register an awaiter callback that calls [`GroupCore::wake`] *after*
+    /// parking. If the group is already cancelled, `wake` is handed back and the
+    /// caller continues the unit itself (its next step reports `Cancelled`).
+    pub(crate) fn park(&self, unit: Unit, awaiter: SharedAwaiter, wake: Wake) -> Result<(), Wake> {
+        let mut parked = self.parked.lock().expect("parked mutex poisoned");
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(wake);
+        }
+        let slot = &mut parked[self.slot(unit)];
+        debug_assert!(slot.is_none(), "{unit:?} parked twice");
+        *slot = Some(Parked {
+            _awaiter: awaiter,
+            wake,
+        });
+        Ok(())
+    }
+
+    /// Takes `unit` out of the parked set; `None` if it was already woken.
+    pub(crate) fn unpark(&self, unit: Unit) -> Option<Wake> {
+        let parked = self.parked.lock().expect("parked mutex poisoned")[self.slot(unit)].take();
+        // The awaiter is released here, outside the lock.
+        parked.map(|parked| parked.wake)
+    }
+
+    /// Wakes `unit` if it is still parked. Called by awaiter callbacks.
+    pub(crate) fn wake(&self, unit: Unit) {
+        if let Some(wake) = self.unpark(unit) {
+            wake();
+        }
+    }
+
+    /// Builds the awaiter callback for a parked `unit`. It only holds the group weakly:
+    /// a parked unit keeps its group alive through its own [`Wake`].
+    pub(crate) fn ready_callback(self: &Arc<Self>, unit: Unit) -> ReadyCallback {
+        let core = Arc::downgrade(self);
+        Box::new(move || {
+            if let Some(core) = core.upgrade() {
+                core.wake(unit);
+            }
+        })
     }
 
     pub(crate) fn hint(&self, unit: Unit) -> TaskHint {
@@ -216,10 +299,10 @@ where
 
     /// Runs one step of `unit`, converting panics into errors and recording statuses.
     ///
-    /// Once a sibling task failed, remaining task steps are skipped and reported as
-    /// `Cancelled` without invoking the task again.
+    /// Once the group is cancelled (a task failed or the host cancelled it), steps are
+    /// skipped and reported as `Cancelled` without invoking the task again.
     pub(crate) fn run_unit(&self, unit: Unit) -> BpResult<TaskStatus, T> {
-        if matches!(unit, Unit::Task(_)) && self.cancelled.load(Ordering::Acquire) {
+        if self.cancelled.load(Ordering::Acquire) {
             return Ok(TaskStatus::Cancelled);
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| match unit {
@@ -261,7 +344,7 @@ where
         match unit {
             Unit::Task(task_id) => {
                 if result.is_err() {
-                    self.cancelled.store(true, Ordering::Release);
+                    self.cancel();
                 }
                 self.results.lock().expect("results mutex poisoned")[task_id] = Some(result);
                 if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -340,21 +423,25 @@ pub(crate) trait Executor: Send + Sync + 'static {
 /// Registers a callback on a scheduler-specific awaiter type.
 pub(crate) type OnReadyFn<T> = fn(&SharedAwaiter, ReadyCallback) -> BpResult<(), T>;
 
+/// [`OnReadyFn`] for the awaiter type `A`.
+pub(crate) fn on_ready<A: NotifyingAwaiter, T: ScheduleTypes>(
+    awaiter: &SharedAwaiter,
+    callback: ReadyCallback,
+) -> BpResult<(), T> {
+    downcast::<A>(awaiter)
+        .map(|awaiter| awaiter.register(callback))
+        .map_err(T::from_schedule_error)
+}
+
 /// Event-driven driver: steps run as pool jobs, blocked units are re-submitted by
 /// awaiter callbacks, and nothing ever polls.
-pub(crate) struct AsyncGroup<T: ScheduleTypes>
-where
-    T::Error: Send + 'static,
-{
+pub(crate) struct AsyncGroup<T: ScheduleTypes> {
     core: Arc<GroupCore<T>>,
     executor: Arc<dyn Executor>,
     on_ready: OnReadyFn<T>,
 }
 
-impl<T: ScheduleTypes> AsyncGroup<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> AsyncGroup<T> {
     /// Schedules every task instance of `group` and returns its handle.
     pub(crate) fn launch(
         core: Arc<GroupCore<T>>,
@@ -402,22 +489,25 @@ where
                 // IO-heavy) step elsewhere: run exactly that step on the IO lane; the
                 // step after it goes back to the unit's own lane.
                 Ok(TaskStatus::Yield) => self.schedule(unit, Some(Lane::Io)),
-                Ok(TaskStatus::Blocked(awaiter)) => {
-                    let driver = Arc::clone(&self);
-                    // The callback owns the awaiter so it stays alive until it is ready
-                    // (resumers only refer to their awaiter weakly).
-                    let keep_alive = Arc::clone(&awaiter);
-                    let resubmit: ReadyCallback = Box::new(move || {
-                        drop(keep_alive);
-                        driver.schedule(unit, None);
-                    });
-                    if let Err(error) = (self.on_ready)(&awaiter, resubmit) {
-                        self.finish(unit, Err(error));
-                    }
-                }
+                Ok(TaskStatus::Blocked(awaiter)) => self.park(unit, awaiter),
                 terminal => self.finish(unit, terminal),
             }
             return;
+        }
+    }
+
+    /// Re-submits `unit` once `awaiter` is ready or the group is cancelled.
+    fn park(self: &Arc<Self>, unit: Unit, awaiter: SharedAwaiter) {
+        let driver = Arc::clone(self);
+        let wake: Wake = Box::new(move || driver.schedule(unit, None));
+        if let Err(wake) = self.core.park(unit, Arc::clone(&awaiter), wake) {
+            return wake();
+        }
+        if let Err(error) = (self.on_ready)(&awaiter, self.core.ready_callback(unit)) {
+            // Unless cancellation already took the unit over, report the bad awaiter.
+            if self.core.unpark(unit).is_some() {
+                self.finish(unit, Err(error));
+            }
         }
     }
 

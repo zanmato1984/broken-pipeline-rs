@@ -6,88 +6,14 @@ use std::time::Duration;
 use arrow_schema::ArrowError;
 use broken_pipeline::{
     traits::arrow::ArrowTypes, BpResult, Continuation, PipelineTypes, SharedResumer, Task,
-    TaskContext, TaskGroup, TaskHint, TaskHintType, TaskStatus,
+    TaskGroup, TaskHint, TaskHintType, TaskStatus,
 };
 use broken_pipeline_schedule::{
     AsyncDualPoolScheduler, NaiveParallelScheduler, ParallelCoroScheduler, ScheduleError,
-    ScheduleTypes, SequentialCoroScheduler, TaskGroupHandle,
+    ScheduleTypes, Scheduler, SequentialCoroScheduler,
 };
 
-trait SchedulerLike: Default + Send + Sync + 'static {
-    fn make_ctx(&self) -> TaskContext<ArrowTypes>;
-    fn schedule(
-        &self,
-        group: TaskGroup<ArrowTypes>,
-        ctx: TaskContext<ArrowTypes>,
-    ) -> TaskGroupHandle<ArrowTypes>;
-    fn wait(&self, handle: TaskGroupHandle<ArrowTypes>) -> BpResult<TaskStatus, ArrowTypes>;
-}
-
-impl SchedulerLike for NaiveParallelScheduler<ArrowTypes> {
-    fn make_ctx(&self) -> TaskContext<ArrowTypes> {
-        self.make_task_context(())
-    }
-    fn schedule(
-        &self,
-        group: TaskGroup<ArrowTypes>,
-        ctx: TaskContext<ArrowTypes>,
-    ) -> TaskGroupHandle<ArrowTypes> {
-        self.schedule_task_group(group, ctx)
-    }
-    fn wait(&self, handle: TaskGroupHandle<ArrowTypes>) -> BpResult<TaskStatus, ArrowTypes> {
-        self.wait_task_group(handle)
-    }
-}
-
-impl SchedulerLike for AsyncDualPoolScheduler<ArrowTypes> {
-    fn make_ctx(&self) -> TaskContext<ArrowTypes> {
-        self.make_task_context(())
-    }
-    fn schedule(
-        &self,
-        group: TaskGroup<ArrowTypes>,
-        ctx: TaskContext<ArrowTypes>,
-    ) -> TaskGroupHandle<ArrowTypes> {
-        self.schedule_task_group(group, ctx)
-    }
-    fn wait(&self, handle: TaskGroupHandle<ArrowTypes>) -> BpResult<TaskStatus, ArrowTypes> {
-        self.wait_task_group(handle)
-    }
-}
-
-impl SchedulerLike for ParallelCoroScheduler<ArrowTypes> {
-    fn make_ctx(&self) -> TaskContext<ArrowTypes> {
-        self.make_task_context(())
-    }
-    fn schedule(
-        &self,
-        group: TaskGroup<ArrowTypes>,
-        ctx: TaskContext<ArrowTypes>,
-    ) -> TaskGroupHandle<ArrowTypes> {
-        self.schedule_task_group(group, ctx)
-    }
-    fn wait(&self, handle: TaskGroupHandle<ArrowTypes>) -> BpResult<TaskStatus, ArrowTypes> {
-        self.wait_task_group(handle)
-    }
-}
-
-impl SchedulerLike for SequentialCoroScheduler<ArrowTypes> {
-    fn make_ctx(&self) -> TaskContext<ArrowTypes> {
-        self.make_task_context(())
-    }
-    fn schedule(
-        &self,
-        group: TaskGroup<ArrowTypes>,
-        ctx: TaskContext<ArrowTypes>,
-    ) -> TaskGroupHandle<ArrowTypes> {
-        self.schedule_task_group(group, ctx)
-    }
-    fn wait(&self, handle: TaskGroupHandle<ArrowTypes>) -> BpResult<TaskStatus, ArrowTypes> {
-        self.wait_task_group(handle)
-    }
-}
-
-fn run_task_group<S: SchedulerLike>(
+fn run_task_group<S: Scheduler<ArrowTypes> + Default>(
     task: Task<ArrowTypes>,
     num_tasks: usize,
     continuation: Option<Continuation<ArrowTypes>>,
@@ -98,12 +24,12 @@ fn run_task_group<S: SchedulerLike>(
     } else {
         TaskGroup::new("ScheduleTest", task, num_tasks)
     };
-    let ctx = scheduler.make_ctx();
-    let handle = scheduler.schedule(group, ctx);
-    scheduler.wait(handle)
+    let ctx = scheduler.make_task_context(());
+    let handle = scheduler.schedule_task_group(group, ctx);
+    scheduler.wait_task_group(handle)
 }
 
-fn run_scheduler_suite<S: SchedulerLike>() {
+fn run_scheduler_suite<S: Scheduler<ArrowTypes> + Default>() {
     let task = Task::new("Task", |_, _| Ok(TaskStatus::Finished));
     let result = run_task_group::<S>(task, 4, None).unwrap();
     assert!(result.is_finished());

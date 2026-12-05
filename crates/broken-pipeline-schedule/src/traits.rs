@@ -92,12 +92,9 @@ impl std::error::Error for ScheduleError {}
 
 /// [`PipelineTypes`] that can be driven by the schedulers in this crate.
 ///
-/// The only extra requirement is a way to turn a [`ScheduleError`] into the pipeline's
-/// error type.
-pub trait ScheduleTypes: PipelineTypes + 'static
-where
-    Self::Error: Send + 'static,
-{
+/// Errors must be `Send` (they cross scheduler threads), and there must be a way to
+/// turn a [`ScheduleError`] into the pipeline's error type.
+pub trait ScheduleTypes: PipelineTypes<Error: Send + 'static> + 'static {
     /// Converts a scheduler-local error into the pipeline error type.
     fn from_schedule_error(error: ScheduleError) -> Self::Error;
 }

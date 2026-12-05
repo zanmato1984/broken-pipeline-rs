@@ -1,8 +1,10 @@
 //! Resumer and awaiter primitives used by the schedulers in this crate.
 //!
 //! Every awaiter only accepts its matching resumer type, mirroring the C++ schedule
-//! runtime. Awaiters hold their resumers strongly while resumers only hold a weak
-//! reference back, so an awaiter whose resumers are never resumed is still freed.
+//! runtime. Awaiters hold their resumers strongly while resumers only refer back to
+//! their awaiters weakly, so an awaiter nobody else holds is freed even if its
+//! resumers are never resumed. (A scheduler keeps the awaiter of a blocked task alive
+//! until the task is woken or its group is cancelled.)
 
 pub mod callback_resumer;
 pub mod conditional_awaiter;

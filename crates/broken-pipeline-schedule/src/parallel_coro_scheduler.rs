@@ -4,12 +4,12 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::thread;
 
-use broken_pipeline::{BpResult, SharedAwaiter, SharedResumer, TaskContext, TaskGroup, TaskStatus};
+use broken_pipeline::{SharedAwaiter, SharedResumer, TaskContext, TaskGroup};
 
-use crate::async_dual_pool_scheduler::on_ready;
 use crate::detail::{CoroAwaiter, CoroResumer};
-use crate::group::{AsyncGroup, Executor, GroupCore, Lane, TaskGroupHandle};
+use crate::group::{on_ready, AsyncGroup, Executor, GroupCore, Lane, TaskGroupHandle};
 use crate::pool::{Job, WorkerPool};
+use crate::scheduler::Scheduler;
 use crate::traits::ScheduleTypes;
 
 /// Number of consecutive `Continue` steps a task may run before yielding its worker.
@@ -26,20 +26,23 @@ const INLINE_CONTINUE_BUDGET: usize = 64;
 ///
 /// Mirrors the C++ `ParallelCoroScheduler`, with Rust closures standing in for C++20
 /// coroutine handles.
-#[derive(Clone)]
-pub struct ParallelCoroScheduler<T: ScheduleTypes>
-where
-    T::Error: Send + 'static,
-{
+pub struct ParallelCoroScheduler<T: ScheduleTypes> {
     max_workers: Option<usize>,
     record_statuses: bool,
     _marker: PhantomData<fn() -> T>,
 }
 
-impl<T: ScheduleTypes> Default for ParallelCoroScheduler<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> Clone for ParallelCoroScheduler<T> {
+    fn clone(&self) -> Self {
+        Self {
+            max_workers: self.max_workers,
+            record_statuses: self.record_statuses,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T: ScheduleTypes> Default for ParallelCoroScheduler<T> {
     fn default() -> Self {
         Self {
             max_workers: None,
@@ -63,10 +66,7 @@ impl Executor for GroupPool {
     }
 }
 
-impl<T: ScheduleTypes> ParallelCoroScheduler<T>
-where
-    T::Error: Send + 'static,
-{
+impl<T: ScheduleTypes> ParallelCoroScheduler<T> {
     /// Caps the number of workers per task group (default: available parallelism).
     pub fn with_max_workers(max_workers: usize) -> Self {
         Self {
@@ -82,9 +82,11 @@ where
         self.record_statuses = true;
         self
     }
+}
 
+impl<T: ScheduleTypes> Scheduler<T> for ParallelCoroScheduler<T> {
     /// Creates a task context whose resumers/awaiters this scheduler understands.
-    pub fn make_task_context(&self, context: T::Context) -> TaskContext<T> {
+    fn make_task_context(&self, context: T::Context) -> TaskContext<T> {
         TaskContext::new(
             context,
             Arc::new(|| Ok(Arc::new(CoroResumer::default()) as SharedResumer)),
@@ -97,7 +99,7 @@ where
     }
 
     /// Starts the group's workers and returns immediately.
-    pub fn schedule_task_group(
+    fn schedule_task_group(
         &self,
         group: TaskGroup<T>,
         task_ctx: TaskContext<T>,
@@ -119,20 +121,5 @@ where
                 core.handle()
             }
         }
-    }
-
-    /// Waits for a group scheduled by this scheduler.
-    pub fn wait_task_group(&self, handle: TaskGroupHandle<T>) -> BpResult<TaskStatus, T> {
-        handle.wait()
-    }
-
-    /// Schedules `group` with a fresh task context and waits for it.
-    pub fn schedule_and_wait(
-        &self,
-        group: TaskGroup<T>,
-        context: T::Context,
-    ) -> BpResult<TaskStatus, T> {
-        let ctx = self.make_task_context(context);
-        self.wait_task_group(self.schedule_task_group(group, ctx))
     }
 }

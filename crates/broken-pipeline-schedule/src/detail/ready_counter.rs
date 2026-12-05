@@ -1,6 +1,6 @@
 //! Shared readiness bookkeeping behind every awaiter in this crate.
 
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Condvar, Mutex};
 
 use broken_pipeline::SharedResumer;
 
@@ -85,7 +85,6 @@ impl ReadyCounter {
 pub(crate) trait NotifyingAwaiter: std::any::Any {
     const NAME: &'static str;
     fn register(&self, callback: ReadyCallback);
-    fn block(&self);
 }
 
 /// Downcasts `awaiter` to `A`, reporting a typed error if the task used an awaiter from
@@ -117,27 +116,15 @@ pub(crate) fn validate(
     Ok(())
 }
 
-/// Builds a weak notifier so that resumers never keep their awaiter alive.
-pub(crate) fn weak_notifier<A, F>(awaiter: &Arc<A>, counter: F) -> impl Fn() + Send + Sync
-where
-    A: Send + Sync + 'static,
-    F: Fn(&A) -> &ReadyCounter + Send + Sync + 'static,
-{
-    let weak: Weak<A> = Arc::downgrade(awaiter);
-    move || {
-        if let Some(awaiter) = weak.upgrade() {
-            counter(&awaiter).notify();
-        }
-    }
-}
-
 /// Defines an awaiter type that only accepts one concrete resumer type.
 macro_rules! define_awaiter {
     ($(#[$meta:meta])* $name:ident, $resumer:ty) => {
         $(#[$meta])*
         pub struct $name {
             resumers: Vec<broken_pipeline::SharedResumer>,
-            counter: $crate::detail::ready_counter::ReadyCounter,
+            // Resumers watch the counter through a `Weak`: they never keep the awaiter
+            // alive, and forget it once the awaiter is gone.
+            counter: std::sync::Arc<$crate::detail::ready_counter::ReadyCounter>,
         }
 
         impl $name {
@@ -163,17 +150,16 @@ macro_rules! define_awaiter {
 
                 let awaiter = std::sync::Arc::new(Self {
                     resumers,
-                    counter: $crate::detail::ready_counter::ReadyCounter::new(num_readies),
+                    counter: std::sync::Arc::new(
+                        $crate::detail::ready_counter::ReadyCounter::new(num_readies),
+                    ),
                 });
                 for resumer in &awaiter.resumers {
-                    let resumer = resumer
+                    resumer
                         .as_any()
                         .downcast_ref::<$resumer>()
-                        .expect("resumer type checked above");
-                    resumer.add_callback($crate::detail::ready_counter::weak_notifier(
-                        &awaiter,
-                        |awaiter: &Self| &awaiter.counter,
-                    ));
+                        .expect("resumer type checked above")
+                        .watch(&awaiter.counter);
                 }
                 Ok(awaiter)
             }
@@ -215,10 +201,6 @@ macro_rules! define_awaiter {
 
             fn register(&self, callback: $crate::detail::ReadyCallback) {
                 self.counter.on_ready(callback);
-            }
-
-            fn block(&self) {
-                self.counter.wait();
             }
         }
     };

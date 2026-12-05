@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use broken_pipeline::{
 };
 use broken_pipeline_schedule::{
     AsyncDualPoolScheduler, NaiveParallelScheduler, ParallelCoroScheduler, ScheduleError,
-    ScheduleTypes, SequentialCoroScheduler, TaskGroupHandle,
+    ScheduleTypes, Scheduler, SequentialCoroScheduler, TaskGroupHandle,
 };
 
 struct Types;
@@ -32,7 +33,8 @@ impl ScheduleTypes for Types {
 
 type Result<T> = BpResult<T, Types>;
 
-trait Scheduler: Send + Sync + 'static {
+/// Test harness over [`Scheduler`] that also says whether a scheduler is parallel.
+trait Harness: Send + Sync + 'static {
     fn ctx(&self) -> TaskContext<Types>;
     fn schedule(&self, group: TaskGroup<Types>, ctx: TaskContext<Types>) -> TaskGroupHandle<Types>;
     /// Whether different task instances of a group can run at the same time.
@@ -46,9 +48,9 @@ trait Scheduler: Send + Sync + 'static {
 
 macro_rules! impl_scheduler {
     ($ty:ty, $parallel:expr) => {
-        impl Scheduler for $ty {
+        impl Harness for $ty {
             fn ctx(&self) -> TaskContext<Types> {
-                self.make_task_context(())
+                Scheduler::make_task_context(self, ())
             }
             fn schedule(
                 &self,
@@ -69,7 +71,7 @@ impl_scheduler!(AsyncDualPoolScheduler<Types>, true);
 impl_scheduler!(ParallelCoroScheduler<Types>, true);
 impl_scheduler!(SequentialCoroScheduler<Types>, false);
 
-fn all_schedulers() -> Vec<(&'static str, Box<dyn Scheduler>)> {
+fn all_schedulers() -> Vec<(&'static str, Box<dyn Harness>)> {
     vec![
         (
             "naive",
@@ -81,7 +83,8 @@ fn all_schedulers() -> Vec<(&'static str, Box<dyn Scheduler>)> {
         ),
         (
             "parallel_coro",
-            Box::new(ParallelCoroScheduler::<Types>::default()),
+            // Enough workers for the concurrency tests even on a single-core machine.
+            Box::new(ParallelCoroScheduler::<Types>::with_max_workers(4)),
         ),
         (
             "sequential_coro",
@@ -93,11 +96,15 @@ fn all_schedulers() -> Vec<(&'static str, Box<dyn Scheduler>)> {
 /// Runs `f` on another thread and fails the test instead of hanging forever.
 fn with_timeout<R: Send + 'static>(name: &str, f: impl FnOnce() -> R + Send + 'static) -> R {
     let (tx, rx) = std::sync::mpsc::channel();
+    let name = name.to_string();
     thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(20))
-        .unwrap_or_else(|_| panic!("{name}: timed out (scheduler hang)"))
+    match rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => panic!("{name}: timed out (scheduler hang)"),
+        Err(RecvTimeoutError::Disconnected) => panic!("{name}: panicked (see above)"),
+    }
 }
 
 fn current_thread_name() -> String {
@@ -318,6 +325,150 @@ fn task_error_stops_siblings_and_is_reported() {
     }
 }
 
+/// Task 1 blocks on a resumer that is never resumed; task 0 fails once it has.
+/// `token` is captured so tests can check that the group was freed.
+fn error_while_sibling_blocked(token: Arc<()>) -> Task<Types> {
+    let sibling_blocked = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(Mutex::new(Vec::<SharedResumer>::new()));
+    Task::new("ErrorWhileSiblingBlocked", move |ctx, task_id| {
+        let _token = &token;
+        if task_id == 1 {
+            let resumer = ctx.make_resumer()?;
+            let awaiter = ctx.make_awaiter(vec![Arc::clone(&resumer)])?;
+            held.lock().unwrap().push(resumer);
+            sibling_blocked.store(true, Ordering::SeqCst);
+            return Ok(TaskStatus::Blocked(awaiter));
+        }
+        if !sibling_blocked.load(Ordering::SeqCst) {
+            thread::yield_now();
+            return Ok(TaskStatus::Continue);
+        }
+        Err("boom".to_string())
+    })
+}
+
+/// Every task instance blocks on a resumer that is never resumed.
+fn block_forever(token: Arc<()>, blocked: Arc<AtomicUsize>) -> Task<Types> {
+    let held = Arc::new(Mutex::new(Vec::<SharedResumer>::new()));
+    Task::new("BlockForever", move |ctx, _| {
+        let _token = &token;
+        let resumer = ctx.make_resumer()?;
+        let awaiter = ctx.make_awaiter(vec![Arc::clone(&resumer)])?;
+        held.lock().unwrap().push(resumer);
+        blocked.fetch_add(1, Ordering::SeqCst);
+        Ok(TaskStatus::Blocked(awaiter))
+    })
+}
+
+fn wait_until(name: &str, what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "{name}: {what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn task_error_wakes_and_cancels_blocked_siblings() {
+    for (name, scheduler) in all_schedulers() {
+        let task = error_while_sibling_blocked(Arc::new(()));
+        let error = with_timeout(name, move || scheduler.run(TaskGroup::new("G", task, 2)))
+            .expect_err("error must surface");
+        assert_eq!(error, "boom", "{name}");
+    }
+}
+
+#[test]
+fn cancel_wakes_blocked_tasks() {
+    for (name, scheduler) in all_schedulers() {
+        const TASKS: usize = 3;
+        let blocked = Arc::new(AtomicUsize::new(0));
+        let task = block_forever(Arc::new(()), Arc::clone(&blocked));
+        let handle = scheduler.schedule(TaskGroup::new("G", task, TASKS), scheduler.ctx());
+        wait_until(name, "tasks never blocked", || {
+            blocked.load(Ordering::SeqCst) == TASKS
+        });
+        assert!(!handle.is_done(), "{name}");
+
+        handle.cancel();
+        let status = with_timeout(name, move || handle.wait());
+        assert!(status.unwrap().is_cancelled(), "{name}");
+        assert_eq!(blocked.load(Ordering::SeqCst), TASKS, "{name}: task re-run");
+    }
+}
+
+#[test]
+fn cancel_wakes_a_blocked_continuation() {
+    for (name, scheduler) in all_schedulers() {
+        let blocked = Arc::new(AtomicUsize::new(0));
+        let cont_blocked = Arc::clone(&blocked);
+        let held = Arc::new(Mutex::new(Vec::<SharedResumer>::new()));
+        let continuation = Continuation::new("BlockedCont", move |ctx| {
+            let resumer = ctx.make_resumer()?;
+            let awaiter = ctx.make_awaiter(vec![Arc::clone(&resumer)])?;
+            held.lock().unwrap().push(resumer);
+            cont_blocked.fetch_add(1, Ordering::SeqCst);
+            Ok(TaskStatus::Blocked(awaiter))
+        });
+        let task = Task::new("Done", |_, _| Ok(TaskStatus::Finished));
+        let group = TaskGroup::with_continuation("G", task, 2, continuation);
+        let handle = scheduler.schedule(group, scheduler.ctx());
+        wait_until(name, "continuation never blocked", || {
+            blocked.load(Ordering::SeqCst) == 1
+        });
+
+        handle.cancel();
+        let status = with_timeout(name, move || handle.wait());
+        assert!(status.unwrap().is_cancelled(), "{name}");
+    }
+}
+
+#[test]
+fn cancelling_a_completed_group_changes_nothing() {
+    for (name, scheduler) in all_schedulers() {
+        let task = Task::new("Done", |_, _| Ok(TaskStatus::Finished));
+        let handle = scheduler.schedule(TaskGroup::new("G", task, 2), scheduler.ctx());
+        wait_until(name, "group never finished", || handle.is_done());
+        handle.cancel();
+        assert!(handle.wait().unwrap().is_finished(), "{name}");
+    }
+}
+
+#[test]
+fn finished_failed_and_cancelled_groups_are_freed() {
+    for (name, scheduler) in all_schedulers() {
+        with_timeout(name, move || {
+            let token = Arc::new(());
+
+            let task = Task::new("Done", {
+                let token = Arc::clone(&token);
+                move |_, _| {
+                    let _token = &token;
+                    Ok(TaskStatus::Finished)
+                }
+            });
+            scheduler.run(TaskGroup::new("G", task, 2)).unwrap();
+
+            let task = error_while_sibling_blocked(Arc::clone(&token));
+            assert!(scheduler.run(TaskGroup::new("G", task, 2)).is_err());
+
+            let blocked = Arc::new(AtomicUsize::new(0));
+            let task = block_forever(Arc::clone(&token), Arc::clone(&blocked));
+            let handle = scheduler.schedule(TaskGroup::new("G", task, 2), scheduler.ctx());
+            wait_until(name, "tasks never blocked", || {
+                blocked.load(Ordering::SeqCst) == 2
+            });
+            handle.cancel();
+            assert!(handle.wait().unwrap().is_cancelled());
+
+            // Workers may still be dropping their last reference right after completion.
+            wait_until(name, "a group was never freed", || {
+                Arc::strong_count(&token) == 1
+            });
+        });
+    }
+}
+
 #[test]
 fn task_panic_is_reported_as_error() {
     for (name, scheduler) in all_schedulers() {
@@ -389,7 +540,7 @@ fn empty_group_runs_only_the_continuation() {
     }
 }
 
-fn logging_schedulers() -> Vec<(&'static str, Box<dyn Scheduler>)> {
+fn logging_schedulers() -> Vec<(&'static str, Box<dyn Harness>)> {
     vec![
         (
             "naive",

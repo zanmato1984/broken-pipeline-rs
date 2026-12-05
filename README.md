@@ -28,23 +28,43 @@ It keeps the same layering as the C++ tree:
     | `AsyncDualPoolScheduler` | shared CPU + IO pools | hint picks the pool; the step after `Yield` runs on IO | re-submitted by the resumer callback |
     | `ParallelCoroScheduler` | per-group pool, `min(tasks, cores)` | ignored | re-queued by the resumer callback |
     | `SequentialCoroScheduler` | one per group | ignored | re-queued by the resumer callback |
-    | `NaiveParallelScheduler` | one per task instance | ignored | thread parks on a condvar |
+    | `NaiveParallelScheduler` | one per task instance | ignored | thread parks until woken |
 
-    No scheduler polls. A failing task stops its siblings, and task panics are
-    reported as errors instead of hanging the group.
+    All four implement the `Scheduler` trait. No scheduler polls. A failing task
+    cancels its group: sibling task instances, including those blocked on an awaiter,
+    are woken and report `Cancelled`. `TaskGroupHandle::cancel` does the same on
+    request, and task panics are reported as errors instead of hanging the group.
 
 ## Quick start
 
 ```rust
-use broken_pipeline::compile;
-use broken_pipeline_schedule::AsyncDualPoolScheduler;
+use broken_pipeline::{compile, TaskGroup};
+use broken_pipeline_schedule::{AsyncDualPoolScheduler, Scheduler};
 
-// `pipeline` is a broken_pipeline::Pipeline<T> built from your operators.
+// `pipeline` is a broken_pipeline::Pipeline<T> built from your operators, where
+// `T: broken_pipeline_schedule::ScheduleTypes`.
 let exec = compile(&pipeline, /* dop */ 8);
 let scheduler = AsyncDualPoolScheduler::<T>::new(/* cpu */ 8, /* io */ 2);
+let ctx = scheduler.make_task_context(query_context);
+let start = |group: TaskGroup<T>| scheduler.schedule_task_group(group, ctx.clone());
+
+// IO-readiness backends are started ahead of the stages they serve.
+let backends: Vec<_> = exec.sink().backend.iter().cloned().map(&start).collect();
 for stage in exec.pipelinexes() {
-    let status = scheduler.schedule_and_wait(stage.pipe_exec().task_group(), context)?;
-    assert!(status.is_finished());
+    for source in stage.source_execs() {
+        for group in source.frontend {
+            start(group).wait()?; // work the source needs before it is called
+        }
+        // `source.backend`, if any, is started like the sink backend.
+    }
+    // The stage itself: `dop` task instances driving every channel into the sink.
+    assert!(start(stage.pipe_exec().task_group()).wait()?.is_finished());
+}
+for group in exec.sink().frontend.iter().cloned() {
+    start(group).wait()?; // for example, build a hash table from what the sink ingested
+}
+for backend in backends {
+    backend.wait()?;
 }
 ```
 
@@ -58,7 +78,8 @@ Both crates enable the `arrow` feature by default. Build without Arrow with
 
 ## Build and test
 
-From the repository root:
+The minimum supported Rust version is 1.85 (that of the Arrow crates). From the
+repository root:
 
 ```bash
 cargo fmt --all
@@ -67,7 +88,8 @@ cargo test --workspace
 ```
 
 The GitHub Actions workflow runs formatting, clippy (with and without default
-features), the tests, and `cargo doc` with warnings denied.
+features), the tests on Linux and macOS (with and without default features), a build
+with the minimum supported Rust version, and `cargo doc` with warnings denied.
 
 ## Notes
 

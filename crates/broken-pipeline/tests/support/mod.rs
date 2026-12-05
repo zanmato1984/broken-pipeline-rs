@@ -1,4 +1,7 @@
 #![allow(dead_code)]
+// Without the `send` feature resumers are not `Send`, so neither is an awaiter that
+// holds them, yet the API keeps it in an `Arc`.
+#![cfg_attr(not(feature = "send"), allow(clippy::arc_with_non_send_sync))]
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};

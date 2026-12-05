@@ -15,13 +15,13 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::types::{BpResult, PipelineTypes, TaskId};
+use crate::types::{BpResult, MaybeSend, MaybeSync, PipelineTypes, TaskId};
 
 /// Scheduler-owned wake-up primitive for a blocked operator.
 ///
 /// Created through [`TaskContext::make_resumer`]. Whoever satisfies the awaited
 /// condition (an IO callback, another operator, ...) calls [`Resumer::resume`].
-pub trait Resumer: Any + Send + Sync {
+pub trait Resumer: Any + MaybeSend + MaybeSync {
     /// Marks the resumer as resumed and wakes whatever waits on it. Idempotent.
     fn resume(&self);
     /// Returns whether [`Resumer::resume`] has been called.
@@ -34,7 +34,7 @@ pub trait Resumer: Any + Send + Sync {
 ///
 /// Opaque to Broken Pipeline: the scheduler that created it (through
 /// [`TaskContext::make_awaiter`]) decides how to wait on it.
-pub trait Awaiter: Any + Send + Sync {
+pub trait Awaiter: Any + MaybeSend + MaybeSync {
     /// Downcasting hook so schedulers can recover their concrete awaiter type.
     fn as_any(&self) -> &dyn Any;
 }
@@ -45,10 +45,50 @@ pub type SharedResumer = Arc<dyn Resumer>;
 pub type SharedAwaiter = Arc<dyn Awaiter>;
 
 /// Creates scheduler-specific resumers.
-pub type ResumerFactory<T> = Arc<dyn Fn() -> BpResult<SharedResumer, T> + Send + Sync + 'static>;
+///
+/// Any closure `Fn() -> BpResult<SharedResumer, T>` that is [`MaybeSend`] and
+/// [`MaybeSync`] coerces to it: `Arc::new(|| ...)`.
+pub type ResumerFactory<T> = Arc<dyn ResumerFactoryFn<T> + 'static>;
 /// Groups resumers into a scheduler-specific awaiter.
-pub type AwaiterFactory<T> =
-    Arc<dyn Fn(Vec<SharedResumer>) -> BpResult<SharedAwaiter, T> + Send + Sync + 'static>;
+///
+/// Any closure `Fn(Vec<SharedResumer>) -> BpResult<SharedAwaiter, T>` that is
+/// [`MaybeSend`] and [`MaybeSync`] coerces to it: `Arc::new(|resumers| ...)`.
+pub type AwaiterFactory<T> = Arc<dyn AwaiterFactoryFn<T> + 'static>;
+
+/// The function behind a [`ResumerFactory`]: `Fn() -> BpResult<SharedResumer, T>`,
+/// plus [`MaybeSend`] and [`MaybeSync`].
+///
+/// A named trait because a trait object can add only auto traits such as `Send` to
+/// `dyn Fn`, and `MaybeSend` is not one. Every such function implements it.
+pub trait ResumerFactoryFn<T: PipelineTypes>:
+    Fn() -> BpResult<SharedResumer, T> + MaybeSend + MaybeSync
+{
+}
+
+impl<T, F> ResumerFactoryFn<T> for F
+where
+    T: PipelineTypes,
+    F: Fn() -> BpResult<SharedResumer, T> + MaybeSend + MaybeSync,
+{
+}
+
+/// The function behind an [`AwaiterFactory`]:
+/// `Fn(Vec<SharedResumer>) -> BpResult<SharedAwaiter, T>`, plus [`MaybeSend`] and
+/// [`MaybeSync`].
+///
+/// A named trait for the same reason as [`ResumerFactoryFn`]. Every such function
+/// implements it.
+pub trait AwaiterFactoryFn<T: PipelineTypes>:
+    Fn(Vec<SharedResumer>) -> BpResult<SharedAwaiter, T> + MaybeSend + MaybeSync
+{
+}
+
+impl<T, F> AwaiterFactoryFn<T> for F
+where
+    T: PipelineTypes,
+    F: Fn(Vec<SharedResumer>) -> BpResult<SharedAwaiter, T> + MaybeSend + MaybeSync,
+{
+}
 
 /// Per-group context handed to every task invocation: the query context plus the
 /// scheduler's resumer/awaiter factories.
@@ -271,8 +311,31 @@ impl Default for TaskHint {
     }
 }
 
-type TaskFn<T> = dyn Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + Send + Sync + 'static;
-type ContinuationFn<T> = dyn Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + Send + Sync + 'static;
+// Named for the same reason as `ResumerFactoryFn`: `dyn Fn(..) + MaybeSend` is not a
+// valid trait object.
+trait TaskFn<T: PipelineTypes>:
+    Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync
+{
+}
+
+impl<T, F> TaskFn<T> for F
+where
+    T: PipelineTypes,
+    F: Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync,
+{
+}
+
+trait ContinuationFn<T: PipelineTypes>:
+    Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync
+{
+}
+
+impl<T, F> ContinuationFn<T> for F
+where
+    T: PipelineTypes,
+    F: Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync,
+{
+}
 
 /// A small-step, re-entrant task function.
 ///
@@ -282,7 +345,7 @@ type ContinuationFn<T> = dyn Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + Se
 /// `task_id` concurrently, but different task ids may run in parallel.
 pub struct Task<T: PipelineTypes> {
     name: String,
-    func: Arc<TaskFn<T>>,
+    func: Arc<dyn TaskFn<T> + 'static>,
     hint: TaskHint,
 }
 
@@ -300,7 +363,7 @@ impl<T: PipelineTypes> Task<T> {
     /// Creates a CPU-hinted task.
     pub fn new<F>(name: impl Into<String>, func: F) -> Self
     where
-        F: Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + Send + Sync + 'static,
+        F: Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync + 'static,
     {
         Self::with_hint(name, func, TaskHint::default())
     }
@@ -308,7 +371,7 @@ impl<T: PipelineTypes> Task<T> {
     /// Creates a task with an explicit scheduling hint.
     pub fn with_hint<F>(name: impl Into<String>, func: F, hint: TaskHint) -> Self
     where
-        F: Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + Send + Sync + 'static,
+        F: Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync + 'static,
     {
         Self {
             name: name.into(),
@@ -338,7 +401,7 @@ impl<T: PipelineTypes> Task<T> {
 /// ...). It follows the same small-step protocol as [`Task`].
 pub struct Continuation<T: PipelineTypes> {
     name: String,
-    func: Arc<ContinuationFn<T>>,
+    func: Arc<dyn ContinuationFn<T> + 'static>,
     hint: TaskHint,
 }
 
@@ -356,7 +419,7 @@ impl<T: PipelineTypes> Continuation<T> {
     /// Creates a CPU-hinted continuation.
     pub fn new<F>(name: impl Into<String>, func: F) -> Self
     where
-        F: Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + Send + Sync + 'static,
+        F: Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync + 'static,
     {
         Self::with_hint(name, func, TaskHint::default())
     }
@@ -364,7 +427,7 @@ impl<T: PipelineTypes> Continuation<T> {
     /// Creates a continuation with an explicit scheduling hint.
     pub fn with_hint<F>(name: impl Into<String>, func: F, hint: TaskHint) -> Self
     where
-        F: Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + Send + Sync + 'static,
+        F: Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync + 'static,
     {
         Self {
             name: name.into(),

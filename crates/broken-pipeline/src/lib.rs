@@ -13,6 +13,16 @@
 //!   stage as `dop` parallel task instances.
 //! - [`traits::arrow`] (feature `arrow`, on by default): an Apache Arrow binding.
 //!
+//! # Features
+//!
+//! - `send` (on by default): operators, resumers, awaiters, their factories, task and
+//!   continuation functions and the query context must be `Send + Sync`. Without it
+//!   they need not be, for a host that runs every lane on one thread; the bounds are
+//!   spelled [`MaybeSend`] and [`MaybeSync`]. The feature is global to a build: if any
+//!   crate in the dependency graph enables it (`broken-pipeline-schedule` does), the
+//!   bounds apply everywhere.
+//! - `arrow` (on by default): the Apache Arrow binding in [`traits::arrow`].
+//!
 //! Schedulers are not part of this crate; `broken-pipeline-schedule` provides
 //! ready-made ones.
 //!
@@ -110,4 +120,4 @@ pub use task::{
     Awaiter, Continuation, Resumer, SharedAwaiter, SharedResumer, Task, TaskContext, TaskGroup,
     TaskHint, TaskHintType, TaskStatus,
 };
-pub use types::{BpResult, PipelineTypes, TaskId, ThreadId};
+pub use types::{BpResult, MaybeSend, MaybeSync, PipelineTypes, TaskId, ThreadId};

@@ -47,6 +47,14 @@ jobs:
       - name: Run Rust tests without default features
         run: cargo test --workspace --no-default-features
 
+      # In a workspace build the schedule crate turns on the core's `send` feature, so
+      # check the core crate on its own to cover it without `send`.
+      - name: Check the core crate without the send feature
+        run: |
+          cargo test -p broken-pipeline --no-default-features
+          cargo clippy -p broken-pipeline --all-targets --no-default-features -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc -p broken-pipeline --no-deps --no-default-features
+
       - name: Run the scheduler example
         run: cargo run -p broken-pipeline-schedule --example union_all --no-default-features
 
@@ -85,3 +93,4 @@ jobs:
         run: |
           cargo test --workspace
           cargo test --workspace --no-default-features
+          cargo test -p broken-pipeline --no-default-features

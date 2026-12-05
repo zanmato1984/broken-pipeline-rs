@@ -103,7 +103,10 @@ fn task_instances_of_one_pipe_exec_run_in_parallel() {
         vec![PipelineChannel::new(source, vec![])],
         sink.clone(),
     );
-    let exec = compile(&pipeline, DOP).pipelinexes()[0].pipe_exec();
+    let exec = compile(&pipeline, DOP)
+        .expect("valid pipeline")
+        .pipelinexes()[0]
+        .pipe_exec();
 
     let workers = (0..DOP)
         .map(|task_id| {
@@ -135,6 +138,6 @@ fn step_rejects_out_of_range_task_id() {
     let sink = Arc::new(ConcurrencyProbeSink::new(1));
     let pipeline =
         Pipeline::<TestTypes>::new("Range", vec![PipelineChannel::new(source, vec![])], sink);
-    let exec = compile(&pipeline, 2).pipelinexes()[0].pipe_exec();
+    let exec = compile(&pipeline, 2).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let _ = exec.step(&test_context(), 2);
 }

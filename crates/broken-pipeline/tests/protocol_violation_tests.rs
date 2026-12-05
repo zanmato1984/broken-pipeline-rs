@@ -111,7 +111,7 @@ fn single_lane_group<T: PipelineTypes<Batch = i32, Context = ()> + 'static>(
 ) -> broken_pipeline::TaskGroup<T> {
     let source: Arc<dyn SourceOperator<T>> = Arc::new(OneBatch(AtomicBool::new(false)));
     let pipeline = Pipeline::new("P", vec![PipelineChannel::new(source, vec![])], sink);
-    compile(&pipeline, 1).pipelinexes()[0]
+    compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0]
         .pipe_exec()
         .task_group()
 }

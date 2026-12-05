@@ -221,7 +221,7 @@ fn errors_from_every_callback_and_state_propagate_and_cancel() {
         ));
         let pipeline =
             Pipeline::<TestTypes>::new("Errors", vec![PipelineChannel::new(source, pipes)], sink);
-        let exec = compile(&pipeline, 2).pipelinexes()[0].pipe_exec();
+        let exec = compile(&pipeline, 2).expect("valid pipeline").pipelinexes()[0].pipe_exec();
 
         assert_eq!(step_until_error(&exec), "boom", "{}", case.name);
         let ctx = test_context();
@@ -252,7 +252,7 @@ fn source_can_finish_with_a_final_batch() {
         vec![PipelineChannel::new(source, vec![])],
         sink,
     );
-    let exec = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let exec = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
 
     assert_eq!(step_until_finished(&exec), ["CONTINUE", "FINISHED"]);
     assert_eq!(
@@ -306,7 +306,7 @@ fn multi_pipe_chain_reenters_the_innermost_pending_pipe_first() {
         vec![PipelineChannel::new(source, vec![pipe1, pipe2])],
         sink,
     );
-    let exec = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let exec = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
 
     step_until_finished(&exec);
     assert_eq!(
@@ -361,7 +361,7 @@ fn multiple_drains_run_in_order_and_flow_through_downstream_pipes() {
         vec![PipelineChannel::new(source, vec![pipe1, pipe2])],
         sink,
     );
-    let exec = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let exec = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
 
     step_until_finished(&exec);
     assert_eq!(
@@ -403,7 +403,7 @@ fn drain_yield_handshake_maps_to_task_yield() {
         vec![PipelineChannel::new(source, vec![pipe])],
         sink,
     );
-    let exec = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let exec = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
 
     assert_eq!(
         step_until_finished(&exec),
@@ -437,7 +437,7 @@ fn blocked_channel_does_not_stall_a_ready_sibling_channel() {
         ],
         sink,
     );
-    let exec = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let exec = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let ctx = test_context();
 
     // The ready channel runs to completion while the first channel's resumer is
@@ -508,7 +508,7 @@ fn implicit_source_runs_downstream_pipes_in_a_second_stage() {
         vec![PipelineChannel::new(source, vec![splitter, downstream])],
         sink,
     );
-    let exec = compile(&pipeline, 1);
+    let exec = compile(&pipeline, 1).expect("valid pipeline");
     assert_eq!(exec.pipelinexes().len(), 2);
 
     // Stage 0 runs the original channel up to (and including) the splitter only

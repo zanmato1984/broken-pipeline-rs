@@ -1,6 +1,7 @@
 //! Pipeline compilation: splitting a pipeline into stages at implicit sources.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 use crate::operator::SharedSourceOp;
@@ -20,32 +21,44 @@ use crate::types::PipelineTypes;
 /// stage is one past the latest stage feeding any of its channels. Implicit sources
 /// are owned by the stage that runs them.
 ///
-/// # Panics
+/// Every channel reports an input id to its operators
+/// ([`crate::TaskContext::input_id`]): its explicit one
+/// ([`PipelineChannel::with_input_id`]), else its index in the pipeline. A channel
+/// rooted at an implicit source reports the input id of the channel it was derived
+/// from (the first channel that lists the pipe).
 ///
-/// - if `dop` is 0;
-/// - if the same source operator (the same `Arc`) feeds more than one channel: every
-///   channel needs its own source;
-/// - if a pipe appears twice on one path, so that it would feed its own implicit
-///   source.
-pub fn compile<T: PipelineTypes>(pipeline: &Pipeline<T>, dop: usize) -> PipelineExec<T> {
-    assert!(
-        dop > 0,
-        "pipeline '{}': dop must be at least 1",
-        pipeline.name()
-    );
+/// # Errors
+///
+/// Returns a [`CompileError`] if `dop` is 0, if the same source operator (the same
+/// `Arc`) feeds more than one channel (every channel needs its own source), or if a
+/// pipe appears twice on one path, so that it would feed its own implicit source.
+pub fn compile<T: PipelineTypes>(
+    pipeline: &Pipeline<T>,
+    dop: usize,
+) -> Result<PipelineExec<T>, CompileError> {
+    if dop == 0 {
+        return Err(CompileError::ZeroDop {
+            pipeline: pipeline.name().to_string(),
+        });
+    }
 
     // Every channel that will run: the pipeline's own, then one per implicit source.
+    // Each gets an explicit input id, so that derived channels can inherit it.
     let mut channels = Vec::<CompiledChannel<T>>::new();
     let mut sources = HashSet::<usize>::new();
-    for channel in pipeline.channels() {
-        assert!(
-            sources.insert(arc_id(channel.source())),
-            "pipeline '{}': source '{}' feeds more than one channel",
-            pipeline.name(),
-            channel.source().name(),
-        );
+    for (index, channel) in pipeline.channels().iter().enumerate() {
+        if !sources.insert(arc_id(channel.source())) {
+            return Err(CompileError::SharedSource {
+                pipeline: pipeline.name().to_string(),
+                source: channel.source().name().to_string(),
+            });
+        }
         channels.push(CompiledChannel {
-            channel: channel.clone(),
+            channel: PipelineChannel::with_input_id(
+                channel.input_id().unwrap_or(index),
+                Arc::clone(channel.source()),
+                channel.pipes().to_vec(),
+            ),
             implicit_source: None,
             feeders: Vec::new(),
         });
@@ -58,21 +71,21 @@ pub fn compile<T: PipelineTypes>(pipeline: &Pipeline<T>, dop: usize) -> Pipeline
     let mut index = 0;
     while index < channels.len() {
         let pipes = channels[index].channel.pipes().to_vec();
-        let input_id = channels[index].channel.input_id();
+        let input_id = channels[index]
+            .channel
+            .input_id()
+            .expect("compiled channels have explicit input ids");
         for (position, pipe) in pipes.iter().enumerate() {
             let target = match implicit_channel_of_pipe.get(&arc_id(pipe)) {
                 Some(target) => *target,
                 None => {
                     let target = pipe.implicit_source().map(|implicit_source| {
                         let tail = pipes[position + 1..].to_vec();
-                        let channel = match input_id {
-                            Some(input_id) => PipelineChannel::with_input_id(
-                                input_id,
-                                Arc::clone(&implicit_source),
-                                tail,
-                            ),
-                            None => PipelineChannel::new(Arc::clone(&implicit_source), tail),
-                        };
+                        let channel = PipelineChannel::with_input_id(
+                            input_id,
+                            Arc::clone(&implicit_source),
+                            tail,
+                        );
                         channels.push(CompiledChannel {
                             channel,
                             implicit_source: Some(implicit_source),
@@ -110,12 +123,11 @@ pub fn compile<T: PipelineTypes>(pipeline: &Pipeline<T>, dop: usize) -> Pipeline
             break;
         }
         rounds += 1;
-        assert!(
-            rounds <= channels.len(),
-            "pipeline '{}': a pipe appears twice on one path and would feed its own \
-             implicit source",
-            pipeline.name(),
-        );
+        if rounds > channels.len() {
+            return Err(CompileError::PipeOnItsOwnPath {
+                pipeline: pipeline.name().to_string(),
+            });
+        }
     }
 
     let mut pipelinexe_infos =
@@ -144,8 +156,59 @@ pub fn compile<T: PipelineTypes>(pipeline: &Pipeline<T>, dop: usize) -> Pipeline
         backend: pipeline.sink().backend(),
     };
 
-    PipelineExec::new(pipeline.name().to_string(), sink, pipelinexes, dop)
+    Ok(PipelineExec::new(
+        pipeline.name().to_string(),
+        sink,
+        pipelinexes,
+        dop,
+    ))
 }
+
+/// Why [`compile()`] rejected a pipeline.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum CompileError {
+    /// `dop` was 0: a stage needs at least one task instance.
+    ZeroDop {
+        /// Name of the rejected pipeline.
+        pipeline: String,
+    },
+    /// The same source operator (the same `Arc`) feeds more than one channel. Every
+    /// channel needs its own source.
+    SharedSource {
+        /// Name of the rejected pipeline.
+        pipeline: String,
+        /// Name of the shared source.
+        source: String,
+    },
+    /// A pipe appears twice on one path, so it would feed its own implicit source.
+    PipeOnItsOwnPath {
+        /// Name of the rejected pipeline.
+        pipeline: String,
+    },
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CompileError::ZeroDop { pipeline } => {
+                write!(f, "pipeline '{pipeline}': dop must be at least 1")
+            }
+            CompileError::SharedSource { pipeline, source } => write!(
+                f,
+                "pipeline '{pipeline}': source '{source}' feeds more than one channel; \
+                 every channel needs its own source"
+            ),
+            CompileError::PipeOnItsOwnPath { pipeline } => write!(
+                f,
+                "pipeline '{pipeline}': a pipe appears twice on one path and would feed \
+                 its own implicit source"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
 
 struct CompiledChannel<T: PipelineTypes> {
     channel: PipelineChannel<T>,

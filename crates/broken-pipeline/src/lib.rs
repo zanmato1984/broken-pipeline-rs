@@ -73,7 +73,7 @@
 //!     vec![PipelineChannel::new(Arc::new(Numbers(AtomicI64::new(0))), vec![Arc::new(Square)])],
 //!     sink.clone(),
 //! );
-//! let exec = compile(&pipeline, 1);
+//! let exec = compile(&pipeline, 1).expect("a valid pipeline");
 //! let stage = exec.pipelinexes()[0].pipe_exec();
 //!
 //! // Nothing in this pipeline blocks, so the factories are never used.
@@ -97,7 +97,7 @@ pub mod task;
 pub mod traits;
 pub mod types;
 
-pub use compile::compile;
+pub use compile::{compile, CompileError};
 pub use operator::{
     OpOutput, PipeOperator, SharedPipeOp, SharedSinkOp, SharedSourceOp, SinkOperator,
     SourceOperator,

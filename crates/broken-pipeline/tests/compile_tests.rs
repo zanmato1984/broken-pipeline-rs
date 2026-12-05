@@ -2,7 +2,7 @@ mod support;
 
 use std::sync::Arc;
 
-use broken_pipeline::{compile, Pipeline, PipelineChannel};
+use broken_pipeline::{compile, CompileError, Pipeline, PipelineChannel};
 
 use support::{
     shared_pipe, shared_sink, shared_source, trace_log, ScriptedPipe, ScriptedSink, ScriptedSource,
@@ -14,7 +14,7 @@ fn compile_empty_pipeline_keeps_layout_non_invasive() {
     let traces = trace_log();
     let sink = shared_sink(ScriptedSink::new("Sink", vec![vec![]], traces));
     let pipeline = Pipeline::<TestTypes>::new("EmptyPipeline", vec![], sink);
-    let exec = compile(&pipeline, 1);
+    let exec = compile(&pipeline, 1).expect("valid pipeline");
 
     assert_eq!(exec.name(), "EmptyPipeline");
     assert_eq!(exec.dop(), 1);
@@ -46,7 +46,7 @@ fn compile_single_channel_pipeline_preserves_original_channel() {
         Arc::clone(&sink),
     );
 
-    let exec = compile(&pipeline, 2);
+    let exec = compile(&pipeline, 2).expect("valid pipeline");
     let stage = &exec.pipelinexes()[0];
 
     assert_eq!(exec.pipelinexes().len(), 1);
@@ -125,7 +125,7 @@ fn compile_triple_stage_pipeline_matches_cpp_stage_splitting() {
         sink,
     );
 
-    let exec = compile(&pipeline, 1);
+    let exec = compile(&pipeline, 1).expect("valid pipeline");
 
     assert_eq!(exec.pipelinexes().len(), 3);
 
@@ -150,6 +150,33 @@ fn compile_triple_stage_pipeline_matches_cpp_stage_splitting() {
     assert_eq!(stage2.num_implicit_sources(), 1);
     assert!(Arc::ptr_eq(stage2.channels()[0].source(), &implicit3));
     assert!(stage2.channels()[0].pipes().is_empty());
+}
+
+#[test]
+fn channels_report_their_pipeline_index_in_every_stage() {
+    let traces = trace_log();
+    let implicit = source("Implicit", &traces);
+    let splitting = pipe("Splitting", Some(&implicit), &traces);
+    let sink = shared_sink(ScriptedSink::new("Sink", vec![vec![]], Arc::clone(&traces)));
+    let pipeline = Pipeline::<TestTypes>::new(
+        "DefaultInputIds",
+        vec![
+            PipelineChannel::new(source("Left", &traces), vec![]),
+            PipelineChannel::new(source("Right", &traces), vec![splitting]),
+        ],
+        sink,
+    );
+
+    let exec = compile(&pipeline, 1).expect("valid pipeline");
+
+    assert_eq!(exec.pipelinexes().len(), 2);
+    let stage0 = exec.pipelinexes()[0].channels();
+    assert_eq!(stage0[0].input_id(), Some(0));
+    assert_eq!(stage0[1].input_id(), Some(1));
+    // Index 0 in its own stage, but derived from the pipeline's channel 1.
+    let stage1 = exec.pipelinexes()[1].channels();
+    assert!(Arc::ptr_eq(stage1[0].source(), &implicit));
+    assert_eq!(stage1[0].input_id(), Some(1));
 }
 
 #[test]
@@ -184,7 +211,7 @@ fn compile_implicit_source_stage_preserves_input_id() {
         sink,
     );
 
-    let exec = compile(&pipeline, 1);
+    let exec = compile(&pipeline, 1).expect("valid pipeline");
 
     assert_eq!(exec.pipelinexes().len(), 2);
     assert_eq!(exec.pipelinexes()[0].channels()[0].input_id(), Some(7));
@@ -196,7 +223,6 @@ fn compile_implicit_source_stage_preserves_input_id() {
 }
 
 #[test]
-#[should_panic(expected = "source 'Shared' feeds more than one channel")]
 fn compile_rejects_a_source_shared_by_two_channels() {
     let traces = trace_log();
     let source = shared_source(ScriptedSource::new(
@@ -213,7 +239,19 @@ fn compile_rejects_a_source_shared_by_two_channels() {
         ],
         sink,
     );
-    compile(&pipeline, 1);
+    let error = compile(&pipeline, 1)
+        .err()
+        .expect("a shared source is rejected");
+    assert_eq!(
+        error,
+        CompileError::SharedSource {
+            pipeline: "SharedSource".to_string(),
+            source: "Shared".to_string(),
+        }
+    );
+    assert!(error
+        .to_string()
+        .contains("source 'Shared' feeds more than one channel"));
 }
 
 #[test]
@@ -228,7 +266,7 @@ fn compiled_plans_clone_and_name_their_task_groups_after_the_stage() {
     let pipeline =
         Pipeline::<TestTypes>::new("Named", vec![PipelineChannel::new(source, vec![])], sink);
     // `TestTypes` is not `Clone`; cloning the plan must not require it.
-    let exec = compile(&pipeline, 2).clone();
+    let exec = compile(&pipeline, 2).expect("valid pipeline").clone();
     let stage = exec.pipelinexes()[0].clone();
     let group = stage.pipe_exec().task_group();
 
@@ -305,7 +343,7 @@ fn compile_orders_stages_after_every_feeder_of_a_shared_pipe() {
         sink,
     );
 
-    let exec = compile(&pipeline, 1);
+    let exec = compile(&pipeline, 1).expect("valid pipeline");
 
     // PX is fed in stages 0 (A, B), 1 (SQ -> R -> PX) and 2 (SR -> PX), so SX runs in
     // stage 3; PY is fed in stages 0 and 3, so SY runs in stage 4.
@@ -336,7 +374,6 @@ fn compile_orders_stages_after_every_feeder_of_a_shared_pipe() {
 }
 
 #[test]
-#[should_panic(expected = "would feed its own implicit source")]
 fn compile_rejects_a_pipe_twice_on_one_path() {
     let traces = trace_log();
     let implicit = source("Implicit", &traces);
@@ -350,11 +387,21 @@ fn compile_rejects_a_pipe_twice_on_one_path() {
         )],
         sink,
     );
-    compile(&pipeline, 1);
+    let error = compile(&pipeline, 1)
+        .err()
+        .expect("a looped pipe is rejected");
+    assert_eq!(
+        error,
+        CompileError::PipeOnItsOwnPath {
+            pipeline: "Loop".to_string(),
+        }
+    );
+    assert!(error
+        .to_string()
+        .contains("would feed its own implicit source"));
 }
 
 #[test]
-#[should_panic(expected = "dop must be at least 1")]
 fn compile_rejects_zero_dop() {
     let traces = trace_log();
     let sink = shared_sink(ScriptedSink::new("Sink", vec![vec![]], Arc::clone(&traces)));
@@ -363,5 +410,15 @@ fn compile_rejects_zero_dop() {
         vec![PipelineChannel::new(source("Source", &traces), vec![])],
         sink,
     );
-    compile(&pipeline, 0);
+    let error = compile(&pipeline, 0).err().expect("dop 0 is rejected");
+    assert_eq!(
+        error,
+        CompileError::ZeroDop {
+            pipeline: "ZeroDop".to_string(),
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "pipeline 'ZeroDop': dop must be at least 1"
+    );
 }

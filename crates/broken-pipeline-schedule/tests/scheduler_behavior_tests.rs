@@ -753,7 +753,7 @@ fn compiled_pipeline_runs_to_completion_on_every_scheduler() {
             vec![PipelineChannel::new(source, vec![pipe])],
             sink.clone(),
         );
-        let exec = compile(&pipeline, DOP);
+        let exec = compile(&pipeline, DOP).expect("valid pipeline");
         let group = exec.pipelinexes()[0].pipe_exec().task_group();
         let status = with_timeout(name, move || scheduler.run(group));
         assert!(status.unwrap().is_finished(), "{name}");
@@ -859,7 +859,7 @@ fn run_racy_pipeline(
         vec![PipelineChannel::new(source, vec![])],
         sink.clone(),
     );
-    let exec = compile(&pipeline, DOP);
+    let exec = compile(&pipeline, DOP).expect("valid pipeline");
     let handle = scheduler.schedule(
         exec.pipelinexes()[0].pipe_exec().task_group(),
         scheduler.ctx(),
@@ -907,5 +907,156 @@ fn stress_racing_resumes_errors_and_cancels() {
                 );
             }
         });
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Regressions found in review.
+
+/// Two channels feed one sink that applies backpressure with a single resumer per
+/// lane, so in one step both channels block on the same resumer.
+#[test]
+fn channels_blocked_on_one_shared_resumer() {
+    struct Emit(AtomicI64);
+    impl SourceOperator<Types> for Emit {
+        fn name(&self) -> &str {
+            "Emit"
+        }
+        fn source(&self, _: &TaskContext<Types>, _: ThreadId) -> Result<OpOutput<i64>> {
+            Ok(if self.0.fetch_add(1, Ordering::SeqCst) < 20 {
+                OpOutput::SourcePipeHasMore(1)
+            } else {
+                OpOutput::Finished(None)
+            })
+        }
+    }
+
+    /// Accepts a batch, then is "full" until a helper thread resumes the lane's one
+    /// resumer; batches arriving meanwhile are buffered and the channel blocked on it.
+    #[derive(Default)]
+    struct LaneBackpressureSink {
+        lane: Mutex<(Option<SharedResumer>, Vec<i64>)>,
+        total: AtomicI64,
+    }
+    impl SinkOperator<Types> for LaneBackpressureSink {
+        fn name(&self) -> &str {
+            "LaneBackpressureSink"
+        }
+        fn sink(
+            &self,
+            ctx: &TaskContext<Types>,
+            _: ThreadId,
+            input: Option<i64>,
+        ) -> Result<OpOutput<i64>> {
+            let mut lane = self.lane.lock().unwrap();
+            if let Some(resumer) = lane.0.clone().filter(|resumer| !resumer.is_resumed()) {
+                lane.1.extend(input);
+                return Ok(OpOutput::Blocked(resumer));
+            }
+            let buffered: i64 = lane.1.drain(..).sum();
+            self.total
+                .fetch_add(buffered + input.unwrap_or(0), Ordering::SeqCst);
+            if input.is_some() {
+                let resumer = ctx.make_resumer()?;
+                lane.0 = Some(Arc::clone(&resumer));
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(1));
+                    resumer.resume();
+                });
+            }
+            Ok(OpOutput::PipeSinkNeedsMore)
+        }
+    }
+
+    for (name, scheduler) in all_schedulers() {
+        let sink = Arc::new(LaneBackpressureSink::default());
+        let pipeline = Pipeline::<Types>::new(
+            "SharedResumer",
+            vec![
+                PipelineChannel::new(Arc::new(Emit(AtomicI64::new(0))), vec![]),
+                PipelineChannel::new(Arc::new(Emit(AtomicI64::new(0))), vec![]),
+            ],
+            sink.clone(),
+        );
+        let group = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0]
+            .pipe_exec()
+            .task_group();
+        let status = with_timeout(name, move || scheduler.run(group));
+        assert!(status.unwrap().is_finished(), "{name}");
+        assert_eq!(sink.total.load(Ordering::SeqCst), 40, "{name}");
+    }
+}
+
+#[test]
+fn dropping_a_handle_cancels_and_frees_its_group() {
+    for (name, scheduler) in all_schedulers() {
+        const TASKS: usize = 2;
+        let token = Arc::new(());
+        let blocked = Arc::new(AtomicUsize::new(0));
+        let task = block_forever(Arc::clone(&token), Arc::clone(&blocked));
+        let handle = scheduler.schedule(TaskGroup::new("G", task, TASKS), scheduler.ctx());
+        wait_until(name, "tasks never blocked", || {
+            blocked.load(Ordering::SeqCst) == TASKS
+        });
+        drop(handle);
+        wait_until(name, "a dropped group was never freed", || {
+            Arc::strong_count(&token) == 1
+        });
+        assert_eq!(blocked.load(Ordering::SeqCst), TASKS, "{name}: task re-run");
+    }
+}
+
+#[test]
+fn a_detached_group_runs_to_completion() {
+    for (name, scheduler) in all_schedulers() {
+        let release = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let task = Task::new("Detached", {
+            let release = Arc::clone(&release);
+            let finished = Arc::clone(&finished);
+            move |_, _| {
+                if !release.load(Ordering::SeqCst) {
+                    thread::yield_now();
+                    return Ok(TaskStatus::Continue);
+                }
+                finished.fetch_add(1, Ordering::SeqCst);
+                Ok(TaskStatus::Finished)
+            }
+        });
+        scheduler
+            .schedule(TaskGroup::new("G", task, 2), scheduler.ctx())
+            .detach();
+        release.store(true, Ordering::SeqCst);
+        wait_until(name, "a detached group never finished", || {
+            finished.load(Ordering::SeqCst) == 2
+        });
+    }
+}
+
+/// Task 1 fails; task 0, already mid-step, fails afterwards because of it. The group
+/// reports the root cause, not the error with the lowest task id.
+#[test]
+fn the_first_error_to_occur_is_reported() {
+    for (name, scheduler) in all_schedulers() {
+        if !scheduler.parallel() {
+            continue; // steps never overlap: task 0 cannot be mid-step
+        }
+        let root_failed = Arc::new(AtomicBool::new(false));
+        let task = Task::new("Cascade", move |_, task_id| {
+            if task_id == 1 {
+                root_failed.store(true, Ordering::SeqCst);
+                return Err("root cause".to_string());
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !root_failed.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            // Give the scheduler time to record task 1's failure first.
+            thread::sleep(Duration::from_millis(20));
+            Err("secondary".to_string())
+        });
+        let error = with_timeout(name, move || scheduler.run(TaskGroup::new("G", task, 2)))
+            .expect_err("error must surface");
+        assert_eq!(error, "root cause", "{name}");
     }
 }

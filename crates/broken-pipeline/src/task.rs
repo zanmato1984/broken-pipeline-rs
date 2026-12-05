@@ -116,7 +116,9 @@ impl<T: PipelineTypes> TaskContext<T> {
     /// Identity of the channel input currently being executed, if any.
     ///
     /// [`crate::PipeExec`] sets it for every operator callback: the channel's explicit
-    /// input id ([`crate::PipelineChannel::with_input_id`]) or its index in the stage.
+    /// input id ([`crate::PipelineChannel::with_input_id`]), else its index in the
+    /// pipeline; a channel rooted at an implicit source inherits the input id of the
+    /// channel it was derived from (see [`crate::compile()`]).
     pub fn input_id(&self) -> Option<usize> {
         self.input_id
     }

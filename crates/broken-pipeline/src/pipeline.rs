@@ -23,7 +23,8 @@ impl<T: PipelineTypes> Clone for PipelineChannel<T> {
 }
 
 impl<T: PipelineTypes> PipelineChannel<T> {
-    /// Creates a channel; its input id defaults to its index in the stage.
+    /// Creates a channel; its input id defaults to its index in the pipeline (see
+    /// [`crate::compile()`]).
     pub fn new(source: SharedSourceOp<T>, pipes: Vec<SharedPipeOp<T>>) -> Self {
         Self {
             input_id: None,

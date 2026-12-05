@@ -21,12 +21,16 @@ use crate::traits::{ScheduleError, ScheduleTypes};
 /// [`TaskGroupHandle::wait`] (or the scheduler's `wait_task_group`) to get the group
 /// result.
 ///
-/// Dropping a handle does not stop the group: it keeps running in the background. Use
-/// [`TaskGroupHandle::cancel`] to stop it.
+/// Dropping a handle cancels its group (see [`TaskGroupHandle::cancel`]) unless the
+/// group already completed: nobody could observe its result, and a group blocked on a
+/// resumer that is never resumed would otherwise stay alive, with its threads, forever.
+/// Use [`TaskGroupHandle::detach`] to let a group run on in the background instead.
+#[must_use = "dropping a TaskGroupHandle cancels its group; call `wait` or `detach`"]
 pub struct TaskGroupHandle<T: ScheduleTypes> {
     completion: Arc<Completion<T>>,
     logs: Arc<StatusLogs>,
     core: Weak<GroupCore<T>>,
+    detached: bool,
 }
 
 impl<T: ScheduleTypes> TaskGroupHandle<T> {
@@ -60,11 +64,29 @@ impl<T: ScheduleTypes> TaskGroupHandle<T> {
 
     /// Blocks until the group completes and returns its result.
     ///
-    /// The result is the first error in task-id order if any task failed, otherwise
-    /// `Cancelled` if any task was cancelled, otherwise the continuation's final status
-    /// (or `Finished` when there is no continuation).
-    pub fn wait(self) -> BpResult<TaskStatus, T> {
-        self.completion.wait()
+    /// The result is the first error to occur if any task failed (the error that
+    /// cancelled the group), otherwise `Cancelled` if any task was cancelled, otherwise
+    /// the continuation's final status (or `Finished` when there is no continuation).
+    pub fn wait(mut self) -> BpResult<TaskStatus, T> {
+        let result = self.completion.wait();
+        self.detached = true; // completed: nothing left to cancel
+        result
+    }
+
+    /// Lets the group run to completion in the background, discarding its result.
+    ///
+    /// A detached group that never completes (for example one blocked on a resumer
+    /// that is never resumed) is never freed.
+    pub fn detach(mut self) {
+        self.detached = true;
+    }
+}
+
+impl<T: ScheduleTypes> Drop for TaskGroupHandle<T> {
+    fn drop(&mut self) {
+        if !self.detached {
+            self.cancel();
+        }
     }
 }
 
@@ -156,6 +178,8 @@ pub(crate) struct GroupCore<T: ScheduleTypes> {
     num_tasks: usize,
     results: Mutex<Vec<Option<BpResult<TaskStatus, T>>>>,
     remaining: AtomicUsize,
+    /// The task that failed first (`NO_TASK` until one does); its error is the group's.
+    first_failed: AtomicUsize,
     cancelled: AtomicBool,
     /// Units blocked on an awaiter, indexed by [`GroupCore::slot`]. Only written while
     /// holding the lock together with `cancelled`, so a unit is either woken by its
@@ -179,6 +203,7 @@ impl<T: ScheduleTypes> GroupCore<T> {
             num_tasks,
             results: Mutex::new((0..num_tasks).map(|_| None).collect()),
             remaining: AtomicUsize::new(num_tasks),
+            first_failed: AtomicUsize::new(NO_TASK),
             cancelled: AtomicBool::new(false),
             parked: Mutex::new((0..=num_tasks).map(|_| None).collect()),
             logs: Arc::new(StatusLogs {
@@ -198,6 +223,7 @@ impl<T: ScheduleTypes> GroupCore<T> {
             completion: Arc::clone(&self.completion),
             logs: Arc::clone(&self.logs),
             core: Arc::downgrade(self),
+            detached: false,
         }
     }
 
@@ -344,6 +370,14 @@ impl<T: ScheduleTypes> GroupCore<T> {
         match unit {
             Unit::Task(task_id) => {
                 if result.is_err() {
+                    // Steps already running when the group is cancelled may still fail,
+                    // often because of the first failure; report the root cause.
+                    let _ = self.first_failed.compare_exchange(
+                        NO_TASK,
+                        task_id,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                     self.cancel();
                 }
                 self.results.lock().expect("results mutex poisoned")[task_id] = Some(result);
@@ -361,7 +395,13 @@ impl<T: ScheduleTypes> GroupCore<T> {
     }
 
     fn after_tasks(&self) -> Next {
-        let results = std::mem::take(&mut *self.results.lock().expect("results mutex poisoned"));
+        let mut results =
+            std::mem::take(&mut *self.results.lock().expect("results mutex poisoned"));
+        let first_failed = self.first_failed.load(Ordering::Acquire);
+        if let Some(Some(Err(error))) = results.get_mut(first_failed).map(Option::take) {
+            self.completion.complete(Err(error));
+            return Next::Done;
+        }
         let mut any_cancelled = false;
         for result in results.into_iter().flatten() {
             match result {
@@ -384,6 +424,9 @@ impl<T: ScheduleTypes> GroupCore<T> {
         }
     }
 }
+
+/// `GroupCore::first_failed` before any task failed.
+const NO_TASK: usize = usize::MAX;
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {

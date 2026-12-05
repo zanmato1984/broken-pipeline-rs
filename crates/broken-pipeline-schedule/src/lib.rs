@@ -13,13 +13,15 @@
 //!    resumer/awaiter factories match the scheduler.
 //! 2. [`Scheduler::schedule_task_group`] starts the group and returns a
 //!    [`TaskGroupHandle`].
-//! 3. [`Scheduler::wait_task_group`] returns the first task error, else `Cancelled` if
-//!    a task was cancelled, else the continuation's result (`Finished` without one).
+//! 3. [`Scheduler::wait_task_group`] returns the first task error to occur, else
+//!    `Cancelled` if a task was cancelled, else the continuation's result (`Finished`
+//!    without one).
 //!
 //! When a task fails, the group is cancelled: the scheduler stops invoking its sibling
 //! task instances and reports them as `Cancelled`, waking those that are blocked on
-//! an awaiter. [`TaskGroupHandle::cancel`] cancels a group on request. Task panics
-//! are caught and reported as [`ScheduleError::TaskPanicked`].
+//! an awaiter. [`TaskGroupHandle::cancel`] cancels a group on request, and so does
+//! dropping its handle without waiting ([`TaskGroupHandle::detach`] opts out). Task
+//! panics are caught and reported as [`ScheduleError::TaskPanicked`].
 //!
 //! The Apache Arrow binding ([`ScheduleTypes`] for
 //! `broken_pipeline::traits::arrow::ArrowTypes`) is behind the default `arrow`

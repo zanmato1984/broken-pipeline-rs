@@ -59,7 +59,7 @@ impl<T: PipelineTypes> Clone for SinkExec<T> {
 pub struct Pipelinexe<T: PipelineTypes> {
     name: String,
     channels: Vec<PipelineChannel<T>>,
-    implicit_sources_keepalive: Vec<SharedSourceOp<T>>,
+    implicit_sources: Vec<SharedSourceOp<T>>,
     sink: SharedSinkOp<T>,
     dop: usize,
 }
@@ -69,7 +69,7 @@ impl<T: PipelineTypes> Clone for Pipelinexe<T> {
         Self {
             name: self.name.clone(),
             channels: self.channels.clone(),
-            implicit_sources_keepalive: self.implicit_sources_keepalive.to_vec(),
+            implicit_sources: self.implicit_sources.to_vec(),
             sink: Arc::clone(&self.sink),
             dop: self.dop,
         }
@@ -80,14 +80,14 @@ impl<T: PipelineTypes> Pipelinexe<T> {
     pub(crate) fn new(
         name: String,
         channels: Vec<PipelineChannel<T>>,
-        implicit_sources_keepalive: Vec<SharedSourceOp<T>>,
+        implicit_sources: Vec<SharedSourceOp<T>>,
         sink: SharedSinkOp<T>,
         dop: usize,
     ) -> Self {
         Self {
             name,
             channels,
-            implicit_sources_keepalive,
+            implicit_sources,
             sink,
             dop,
         }
@@ -110,7 +110,7 @@ impl<T: PipelineTypes> Pipelinexe<T> {
 
     /// Number of implicit sources owned (kept alive) by this stage.
     pub fn num_implicit_sources(&self) -> usize {
-        self.implicit_sources_keepalive.len()
+        self.implicit_sources.len()
     }
 
     /// Frontend/backend task groups of every channel source, in channel order.
@@ -336,7 +336,7 @@ impl<T: PipelineTypes> ExecState<T> {
                 if resumer.is_resumed() {
                     local.resumers[channel_id] = None;
                 } else {
-                    blocked_resumers.push(Arc::clone(resumer));
+                    push_unique(&mut blocked_resumers, resumer);
                     all_finished = false;
                     continue;
                 }
@@ -367,7 +367,7 @@ impl<T: PipelineTypes> ExecState<T> {
 
             if let OpOutput::Blocked(resumer) = &out {
                 local.resumers[channel_id] = Some(Arc::clone(resumer));
-                blocked_resumers.push(Arc::clone(resumer));
+                push_unique(&mut blocked_resumers, resumer);
             } else {
                 all_unfinished_blocked = false;
             }
@@ -417,6 +417,15 @@ enum LastOutcome {
     Continue,
     Yield,
     Cancelled,
+}
+
+/// Adds `resumer` to the resumers a blocked task waits on, unless it is already there:
+/// channels may block on one shared resumer (for example a sink's per-lane
+/// backpressure), and an awaiter must count each resumer once.
+fn push_unique(resumers: &mut Vec<SharedResumer>, resumer: &SharedResumer) {
+    if !resumers.iter().any(|known| Arc::ptr_eq(known, resumer)) {
+        resumers.push(Arc::clone(resumer));
+    }
 }
 
 /// State owned by one task instance.

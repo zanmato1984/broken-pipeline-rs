@@ -48,7 +48,7 @@ use broken_pipeline_schedule::{AsyncDualPoolScheduler, Scheduler};
 
 // `pipeline` is a broken_pipeline::Pipeline<T> built from your operators, where
 // `T: broken_pipeline_schedule::ScheduleTypes`.
-let exec = compile(&pipeline, /* dop */ 8);
+let exec = compile(&pipeline, /* dop */ 8)?; // rejects invalid pipelines with a CompileError
 let scheduler = AsyncDualPoolScheduler::<T>::new(/* cpu */ 8, /* io */ 2);
 let ctx = scheduler.make_task_context(query_context);
 let start = |group: TaskGroup<T>| scheduler.schedule_task_group(group, ctx.clone());

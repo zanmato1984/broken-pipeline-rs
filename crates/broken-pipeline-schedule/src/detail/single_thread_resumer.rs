@@ -8,6 +8,8 @@ use super::CallbackResumer;
 
 /// Resumer used by [`crate::SequentialCoroScheduler`] (paired with
 /// [`super::SingleThreadAwaiter`]).
+///
+/// It resumes like a [`CallbackResumer`]: awaiters first, then callbacks.
 #[derive(Default)]
 pub struct SingleThreadResumer {
     inner: CallbackResumer,

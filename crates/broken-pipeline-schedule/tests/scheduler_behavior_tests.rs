@@ -9,10 +9,13 @@ use std::time::{Duration, Instant};
 
 use broken_pipeline::{
     compile, BpResult, Continuation, OpOutput, PipeOperator, Pipeline, PipelineChannel,
-    PipelineTypes, SharedResumer, SharedSourceOp, SinkOperator, SourceOperator, Task, TaskContext,
-    TaskGroup, TaskHint, TaskStatus, ThreadId,
+    PipelineTypes, SharedAwaiter, SharedResumer, SharedSourceOp, SinkOperator, SourceOperator,
+    Task, TaskContext, TaskGroup, TaskHint, TaskStatus, ThreadId,
 };
-use broken_pipeline_schedule::detail::{CallbackResumer, CoroResumer, SingleThreadResumer};
+use broken_pipeline_schedule::detail::{
+    CallbackResumer, ConditionalAwaiter, CoroAwaiter, CoroResumer, FutureAwaiter,
+    SingleThreadAwaiter, SingleThreadResumer,
+};
 use broken_pipeline_schedule::{
     run_pipeline, run_pipeline_with, AsyncDualPoolScheduler, CancellationToken,
     NaiveParallelScheduler, ParallelCoroScheduler, ScheduleError, ScheduleTypes, Scheduler,
@@ -1752,6 +1755,65 @@ fn add_callback(resumer: &SharedResumer, callback: impl Fn() + Send + Sync + 'st
         resumer.add_callback(callback);
     } else {
         panic!("a resumer of none of the schedulers");
+    }
+}
+
+/// Registers `callback` on an awaiter made by any of the schedulers.
+fn on_ready(awaiter: &SharedAwaiter, callback: impl FnOnce() + Send + 'static) {
+    let awaiter = awaiter.as_any();
+    if let Some(awaiter) = awaiter.downcast_ref::<ConditionalAwaiter>() {
+        awaiter.on_ready(callback);
+    } else if let Some(awaiter) = awaiter.downcast_ref::<FutureAwaiter>() {
+        awaiter.on_ready(callback);
+    } else if let Some(awaiter) = awaiter.downcast_ref::<CoroAwaiter>() {
+        awaiter.on_ready(callback);
+    } else if let Some(awaiter) = awaiter.downcast_ref::<SingleThreadAwaiter>() {
+        awaiter.on_ready(callback);
+    } else {
+        panic!("an awaiter of none of the schedulers");
+    }
+}
+
+// A callback that panics, on the resumer or on the awaiter (registered before the
+// scheduler's, by the task that blocks), must not cost the blocked task its wake-up:
+// the panic reaches the thread that resumed, and the task runs on.
+#[test]
+fn a_panicking_resume_callback_does_not_lose_the_wake_up() {
+    for (name, scheduler) in all_schedulers() {
+        for on_awaiter in [false, true] {
+            let resumer = scheduler.ctx().make_resumer().unwrap();
+            if !on_awaiter {
+                add_callback(&resumer, || panic!("resumer callback panicked"));
+            }
+            let blocked = Arc::new(AtomicBool::new(false));
+            let task = {
+                let (resumer, blocked) = (Arc::clone(&resumer), Arc::clone(&blocked));
+                Task::new("Blocked", move |ctx: &TaskContext<Types>, _| {
+                    if blocked.load(Ordering::SeqCst) {
+                        return Ok(TaskStatus::Finished);
+                    }
+                    let awaiter = ctx.make_awaiter(vec![Arc::clone(&resumer)])?;
+                    if on_awaiter {
+                        on_ready(&awaiter, || panic!("awaiter callback panicked"));
+                    }
+                    blocked.store(true, Ordering::SeqCst);
+                    Ok(TaskStatus::Blocked(awaiter))
+                })
+            };
+            let handle = scheduler.schedule(TaskGroup::new("G", task, 1), scheduler.ctx());
+            wait_until(name, "task never blocked", || {
+                blocked.load(Ordering::SeqCst)
+            });
+            // Time to park the task: resuming sooner would not need a wake-up.
+            thread::sleep(Duration::from_millis(20));
+            let resumed = thread::spawn(move || resumer.resume()).join();
+            assert!(
+                resumed.is_err(),
+                "{name}: the panic did not reach the resumer"
+            );
+            let status = with_timeout(name, move || handle.wait());
+            assert!(status.unwrap().is_finished(), "{name}, {on_awaiter}");
+        }
     }
 }
 

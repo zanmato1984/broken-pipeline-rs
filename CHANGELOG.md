@@ -1,9 +1,9 @@
 # Changelog
 
 All notable changes to this workspace are recorded here. Both crates share one
-version; neither is published yet.
+version. Releases are tagged on GitHub; neither crate is published to crates.io.
 
-## Unreleased
+## 0.2.0 (2026-12-05)
 
 ### Fixed
 

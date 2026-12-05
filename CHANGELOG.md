@@ -31,6 +31,11 @@ version; neither is published yet.
 - A blocked task waited on the same resumer more than once when several channels
   blocked on it.
 - The MSRV CI job tested the stable toolchain; it now runs Rust 1.85.
+- Every `PipeExec` step cloned the one `Arc` all lanes share (to tag the context with
+  the channel's input id), so lanes contended on its reference count and 8 lanes
+  moved fewer batches in total than one. The tagged context is now kept per lane and
+  channel, and per-lane state is cache-padded: time per batch of a lane stays flat
+  from 1 to 8 lanes (`benches/lane_scaling.rs`).
 
 ### Changed
 
@@ -54,7 +59,10 @@ version; neither is published yet.
 - `Scheduler` trait implemented by all four schedulers, and
   `TaskGroupHandle::cancel`.
 - `run_pipeline` runs a whole compiled pipeline: every stage, and the frontends and
-  backends of its sources and sink, in order.
+  backends of its sources and sink, in order. A backend that fails cancels the group
+  running at the time; the backends still running are cancelled and waited for
+  before it returns. `run_pipeline_with` and `CancellationToken` stop a run from
+  another thread.
 - `TaskHint::cpu()` and `TaskHint::io()`; `Display` for `TaskStatus`.
 - API documentation for every public item, a runnable crate-level example, the
   `union_all` example of the schedule crate, and a std-only scheduler benchmark

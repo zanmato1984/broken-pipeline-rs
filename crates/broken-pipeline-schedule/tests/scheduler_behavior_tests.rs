@@ -13,8 +13,9 @@ use broken_pipeline::{
     TaskGroup, TaskHint, TaskStatus, ThreadId,
 };
 use broken_pipeline_schedule::{
-    run_pipeline, AsyncDualPoolScheduler, NaiveParallelScheduler, ParallelCoroScheduler,
-    ScheduleError, ScheduleTypes, Scheduler, SequentialCoroScheduler, TaskGroupHandle,
+    run_pipeline, run_pipeline_with, AsyncDualPoolScheduler, CancellationToken,
+    NaiveParallelScheduler, ParallelCoroScheduler, ScheduleError, ScheduleTypes, Scheduler,
+    SequentialCoroScheduler, TaskGroupHandle,
 };
 
 struct Types;
@@ -1380,5 +1381,149 @@ fn run_pipeline_stops_at_the_first_failure() {
             !log.iter().any(|entry| entry.starts_with("sink frontend")),
             "{name}: {log:?}"
         );
+    }
+}
+
+/// Blocks until the data its backend fetches has arrived; the backend fails instead of
+/// fetching it.
+struct StarvedSource {
+    resumer: Mutex<Option<SharedResumer>>,
+}
+
+impl SourceOperator<Types> for StarvedSource {
+    fn name(&self) -> &str {
+        "StarvedSource"
+    }
+    fn source(&self, ctx: &TaskContext<Types>, _: ThreadId) -> Result<OpOutput<i64>> {
+        let mut slot = self.resumer.lock().unwrap();
+        if let Some(resumer) = slot.as_ref() {
+            if resumer.is_resumed() {
+                return Ok(OpOutput::Finished(None));
+            }
+            return Ok(OpOutput::Blocked(Arc::clone(resumer)));
+        }
+        let resumer = ctx.make_resumer()?;
+        *slot = Some(Arc::clone(&resumer));
+        Ok(OpOutput::Blocked(resumer))
+    }
+    fn backend(&self) -> Option<TaskGroup<Types>> {
+        let task = Task::with_hint(
+            "Fetch",
+            |_, _| {
+                thread::sleep(Duration::from_millis(20)); // the stage blocks first
+                Err("fetch failed".to_string())
+            },
+            TaskHint::io(),
+        );
+        Some(TaskGroup::new("Fetch", task, 1))
+    }
+}
+
+/// Discards batches; its backend blocks until cancelled.
+struct DiscardSink;
+
+impl SinkOperator<Types> for DiscardSink {
+    fn name(&self) -> &str {
+        "DiscardSink"
+    }
+    fn sink(&self, _: &TaskContext<Types>, _: ThreadId, _: Option<i64>) -> Result<OpOutput<i64>> {
+        Ok(OpOutput::PipeSinkNeedsMore)
+    }
+    fn backend(&self) -> Option<TaskGroup<Types>> {
+        let task = Task::with_hint(
+            "Endless",
+            |ctx: &TaskContext<Types>, _| {
+                let resumer = ctx.make_resumer()?;
+                Ok(TaskStatus::Blocked(ctx.make_awaiter(vec![resumer])?))
+            },
+            TaskHint::io(),
+        );
+        Some(TaskGroup::new("Endless", task, 1))
+    }
+}
+
+// Without the backend's failure cancelling the stage, the stage waits forever for the
+// data; without cancelling the sink's backend, run_pipeline never returns either.
+#[test]
+fn run_pipeline_reports_a_backend_that_fails_while_the_stage_waits_for_it() {
+    for (name, scheduler) in all_schedulers() {
+        let source: SharedSourceOp<Types> = Arc::new(StarvedSource {
+            resumer: Mutex::new(None),
+        });
+        let pipeline = Pipeline::<Types>::new(
+            "Starved",
+            vec![PipelineChannel::new(source, vec![])],
+            Arc::new(DiscardSink),
+        );
+        let exec = compile(&pipeline, 2).expect("valid pipeline");
+        let status = with_timeout(name, move || {
+            run_pipeline(scheduler.as_scheduler(), &exec, &scheduler.ctx())
+        });
+        assert_eq!(status.err().as_deref(), Some("fetch failed"), "{name}");
+    }
+}
+
+/// Blocks forever on a resumer nothing resumes; counts its calls.
+struct StuckSource {
+    calls: Arc<AtomicUsize>,
+}
+
+impl SourceOperator<Types> for StuckSource {
+    fn name(&self) -> &str {
+        "StuckSource"
+    }
+    fn source(&self, ctx: &TaskContext<Types>, _: ThreadId) -> Result<OpOutput<i64>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(OpOutput::Blocked(ctx.make_resumer()?))
+    }
+}
+
+fn stuck_pipeline(calls: &Arc<AtomicUsize>) -> Pipeline<Types> {
+    let source: SharedSourceOp<Types> = Arc::new(StuckSource {
+        calls: Arc::clone(calls),
+    });
+    Pipeline::<Types>::new(
+        "Stuck",
+        vec![PipelineChannel::new(source, vec![])],
+        Arc::new(DiscardSink),
+    )
+}
+
+#[test]
+fn a_cancelled_token_stops_a_running_pipeline() {
+    for (name, scheduler) in all_schedulers() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let exec = compile(&stuck_pipeline(&calls), 2).expect("valid pipeline");
+        let token = CancellationToken::new();
+        let canceller = {
+            let (token, calls) = (token.clone(), Arc::clone(&calls));
+            thread::spawn(move || {
+                // Cancel once the stage is blocked (and the sink's backend runs).
+                while calls.load(Ordering::SeqCst) < 2 {
+                    thread::yield_now();
+                }
+                token.cancel();
+            })
+        };
+        let status = with_timeout(name, move || {
+            run_pipeline_with(scheduler.as_scheduler(), &exec, &scheduler.ctx(), &token)
+        });
+        canceller.join().unwrap();
+        assert!(matches!(status, Ok(TaskStatus::Cancelled)), "{name}");
+    }
+}
+
+#[test]
+fn a_token_cancelled_before_the_run_starts_nothing() {
+    for (name, scheduler) in all_schedulers() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let exec = compile(&stuck_pipeline(&calls), 2).expect("valid pipeline");
+        let token = CancellationToken::new();
+        token.cancel();
+        let status = with_timeout(name, move || {
+            run_pipeline_with(scheduler.as_scheduler(), &exec, &scheduler.ctx(), &token)
+        });
+        assert!(matches!(status, Ok(TaskStatus::Cancelled)), "{name}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{name}");
     }
 }

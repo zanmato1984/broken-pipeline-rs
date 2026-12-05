@@ -66,9 +66,12 @@ assert!(status.is_finished());
 backends start, their frontends run, then the stage's `dop` task instances drive every
 channel into the sink), then the sink's frontends (for example building a hash table
 from what the sink ingested), and finally waits for the backends. It stops at the
-first group that fails. A host that wants another policy can schedule the same task
-groups itself (`PipelineExec::sink`, `Pipelinexe::source_execs`,
-`Pipelinexe::pipe_exec`).
+first group that fails; a backend that fails while a stage runs cancels that stage
+(which may be waiting for the backend's data). Before returning, it cancels the
+backends still running and waits for them. `run_pipeline_with` takes a
+`CancellationToken`, so another thread can stop the run (a query abort, a satisfied
+`LIMIT`). A host that wants another policy can schedule the same task groups itself
+(`PipelineExec::sink`, `Pipelinexe::source_execs`, `Pipelinexe::pipe_exec`).
 
 A complete, runnable example (operators included) is in the `broken-pipeline` crate
 documentation (`cargo doc --open -p broken-pipeline`). The schedule crate's
@@ -111,10 +114,15 @@ On an Apple M4 Max (14 cores):
 
 | Scheduler | ns/step | ns/batch |
 |---|---|---|
-| `AsyncDualPoolScheduler` (8 CPU, 2 IO threads) | 40 | 99 |
-| `ParallelCoroScheduler` | 15 | 98 |
-| `NaiveParallelScheduler` | 1 | 88 |
-| `SequentialCoroScheduler` | 28 | 75 |
+| `AsyncDualPoolScheduler` (8 CPU, 2 IO threads) | 36 | 56 |
+| `ParallelCoroScheduler` | 15 | 20 |
+| `NaiveParallelScheduler` | 1 | 14 |
+| `SequentialCoroScheduler` | 29 | 45 |
+
+`cargo bench -p broken-pipeline --no-default-features` checks that `PipeExec` scales
+with lanes: each lane steps on a thread of its own with clones of one context, and
+the time per batch of a lane stays at about 16 ns from 1 to 8 lanes. (Lanes share no
+writable state in `PipeExec`; per-lane operator state is the operators' business.)
 
 Numbers vary between runs and machines; treat them as orders of magnitude.
 

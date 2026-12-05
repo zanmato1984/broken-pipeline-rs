@@ -57,7 +57,9 @@ pub type AwaiterFactory<T> =
 /// `broken-pipeline-schedule`); Broken Pipeline never constructs one itself.
 pub struct TaskContext<T: PipelineTypes> {
     // Everything but the input id lives behind one Arc, so tagging a context with an
-    // input id (once per PipeExec step) costs a single reference-count update.
+    // input id costs a single reference-count update. `PipeExec` keeps the tagged copy
+    // of each lane and channel, so steps do not touch that count, which every lane
+    // shares.
     shared: Arc<SharedContext<T>>,
     input_id: Option<usize>,
 }
@@ -129,6 +131,18 @@ impl<T: PipelineTypes> TaskContext<T> {
             shared: Arc::clone(&self.shared),
             input_id: Some(input_id),
         }
+    }
+
+    /// Returns `cache`, set to this context tagged with `input_id` unless it already
+    /// is (it shares this context's state and has that input id).
+    pub(crate) fn tagged<'a>(&self, input_id: usize, cache: &'a mut Option<Self>) -> &'a Self {
+        let fresh = cache.as_ref().is_some_and(|cached| {
+            cached.input_id == Some(input_id) && Arc::ptr_eq(&cached.shared, &self.shared)
+        });
+        if !fresh {
+            *cache = Some(self.with_input_id(input_id));
+        }
+        cache.as_ref().expect("set above")
     }
 
     /// Creates a resumer understood by the current scheduler.

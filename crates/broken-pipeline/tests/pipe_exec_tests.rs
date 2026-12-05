@@ -661,3 +661,76 @@ fn explicit_channel_input_id_reaches_pipe_drain_and_sink() {
         ]
     );
 }
+
+/// The query context and input id of each call.
+type ContextLog = Arc<Mutex<Vec<(usize, Option<usize>)>>>;
+
+/// Records the query context and input id each call sees.
+struct ContextRecordingSink {
+    log: ContextLog,
+}
+
+impl SinkOperator<TestTypes> for ContextRecordingSink {
+    fn name(&self) -> &str {
+        "ContextRecordingSink"
+    }
+
+    fn sink(
+        &self,
+        ctx: &TaskContext<TestTypes>,
+        _thread_id: ThreadId,
+        input: Option<i32>,
+    ) -> Result<OpOutput<i32>, String> {
+        if input.is_some() {
+            self.log
+                .lock()
+                .expect("context log mutex poisoned")
+                .push((*ctx.context(), ctx.input_id()));
+        }
+        Ok(OpOutput::PipeSinkNeedsMore)
+    }
+}
+
+// PipeExec keeps each lane's context tagged with the input id between steps; a step
+// with another context must still show operators that context.
+#[test]
+fn every_step_passes_its_own_context_to_operators() {
+    let source = shared_source(ScriptedSource::new(
+        "Source",
+        vec![vec![
+            Step::output(ScriptOutput::SourcePipeHasMore(1)),
+            Step::output(ScriptOutput::SourcePipeHasMore(2)),
+            Step::output(ScriptOutput::SourcePipeHasMore(3)),
+            Step::output(ScriptOutput::Finished(None)),
+        ]],
+        trace_log(),
+    ));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = shared_sink(ContextRecordingSink {
+        log: Arc::clone(&log),
+    });
+    let pipeline = Pipeline::<TestTypes>::new(
+        "Contexts",
+        vec![PipelineChannel::with_input_id(5, source, vec![])],
+        sink,
+    );
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
+    let context = |value: usize| {
+        let base = test_context();
+        TaskContext::new(
+            value,
+            Arc::new(move || base.make_resumer()),
+            Arc::new(|_| Err("no awaiter".to_string())),
+        )
+    };
+    let first = context(1);
+
+    assert!(runtime.step(&first, 0).unwrap().is_continue());
+    assert!(runtime.step(&first.clone(), 0).unwrap().is_continue());
+    assert!(runtime.step(&context(2), 0).unwrap().is_continue());
+    assert!(runtime.step(&context(3), 0).unwrap().is_finished());
+    assert_eq!(
+        *log.lock().expect("context log mutex poisoned"),
+        vec![(1, Some(5)), (1, Some(5)), (2, Some(5))]
+    );
+}

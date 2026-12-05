@@ -314,8 +314,9 @@ struct ExecState<T: PipelineTypes> {
     /// Per channel: the distinct pipes it shares with another channel.
     shared_pipes: Vec<Vec<usize>>,
     /// Per-task-instance state. Only task instance `i` ever locks `tasks[i]`, so the
-    /// locks are uncontended under a contract-abiding scheduler.
-    tasks: Vec<Mutex<TaskLocal>>,
+    /// locks are uncontended under a contract-abiding scheduler; padding keeps lanes
+    /// from sharing cache lines.
+    tasks: Vec<CachePadded<Mutex<TaskLocal<T>>>>,
     cancelled: AtomicBool,
 }
 
@@ -344,7 +345,7 @@ impl<T: PipelineTypes> ExecState<T> {
             .collect::<Vec<_>>();
         let num_pipes = layout.num_inputs.len();
         let tasks = (0..dop)
-            .map(|_| Mutex::new(TaskLocal::new(channels.len(), num_pipes)))
+            .map(|_| CachePadded(Mutex::new(TaskLocal::new(channels.len(), num_pipes))))
             .collect();
 
         Self {
@@ -411,8 +412,12 @@ impl<T: PipelineTypes> ExecState<T> {
                 continue;
             }
 
-            let out = match self.channels[channel_id].step(
-                ctx,
+            // Operators see the channel's input id; the tagged context is kept per lane
+            // and channel, so a step does not touch the reference count all lanes share.
+            let channel = &self.channels[channel_id];
+            let input_ctx = ctx.tagged(channel.input_id, &mut local.contexts[channel_id]);
+            let out = match channel.step(
+                input_ctx,
                 thread_id,
                 &mut local.channels[channel_id],
                 &mut local.pipes,
@@ -498,22 +503,37 @@ fn push_unique(resumers: &mut Vec<SharedResumer>, resumer: &SharedResumer) {
     }
 }
 
+/// Keeps a value on cache lines of its own (128 bytes covers the line size, or the
+/// adjacent-line prefetch pair, of common CPUs).
+#[repr(align(128))]
+struct CachePadded<V>(V);
+
+impl<V> std::ops::Deref for CachePadded<V> {
+    type Target = V;
+    fn deref(&self) -> &V {
+        &self.0
+    }
+}
+
 /// State owned by one task instance.
-struct TaskLocal {
+struct TaskLocal<T: PipelineTypes> {
     finished: Vec<bool>,
     resumers: Vec<Option<SharedResumer>>,
     yielded_channel: Option<usize>,
     channels: Vec<ChannelLocal>,
+    /// Per channel: the step's context tagged with the channel's input id.
+    contexts: Vec<Option<TaskContext<T>>>,
     pipes: LanePipes,
 }
 
-impl TaskLocal {
+impl<T: PipelineTypes> TaskLocal<T> {
     fn new(num_channels: usize, num_pipes: usize) -> Self {
         Self {
             finished: vec![false; num_channels],
             resumers: vec![None; num_channels],
             yielded_channel: None,
             channels: (0..num_channels).map(|_| ChannelLocal::default()).collect(),
+            contexts: (0..num_channels).map(|_| None).collect(),
             pipes: LanePipes {
                 holders: vec![None; num_pipes],
                 arrivals: vec![0; num_pipes],
@@ -586,8 +606,10 @@ impl PipeLayout {
     }
 }
 
-/// Per-task-instance progress of one channel.
+/// Per-task-instance progress of one channel, written on every step (aligned so that
+/// lanes do not share its cache lines).
 #[derive(Default)]
+#[repr(align(128))]
 struct ChannelLocal {
     sinking: bool,
     pipe_stack: Vec<usize>,
@@ -647,9 +669,10 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
         }
     }
 
+    /// One step of this channel; `input_ctx` is tagged with its input id.
     fn step(
         &self,
-        ctx: &TaskContext<T>,
+        input_ctx: &TaskContext<T>,
         thread_id: ThreadId,
         local: &mut ChannelLocal,
         lane: &mut LanePipes,
@@ -659,28 +682,26 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
             return Ok(OpOutput::Cancelled);
         }
 
-        let input_ctx = ctx.with_input_id(self.input_id);
-
         if local.sinking {
             local.sinking = false;
-            return self.sink_step(&input_ctx, thread_id, local, None);
+            return self.sink_step(input_ctx, thread_id, local, None);
         }
 
         if let Some(pipe_id) = local.pipe_stack.pop() {
-            return self.pipe_step(&input_ctx, thread_id, local, lane, pipe_id, None);
+            return self.pipe_step(input_ctx, thread_id, local, lane, pipe_id, None);
         }
 
         if !local.source_done {
-            match self.source.source(&input_ctx, thread_id)? {
+            match self.source.source(input_ctx, thread_id)? {
                 OpOutput::Blocked(resumer) => return Ok(OpOutput::Blocked(resumer)),
                 OpOutput::Finished(batch) => {
                     local.source_done = true;
                     if let Some(batch) = batch {
-                        return self.pipe_step(&input_ctx, thread_id, local, lane, 0, Some(batch));
+                        return self.pipe_step(input_ctx, thread_id, local, lane, 0, Some(batch));
                     }
                 }
                 OpOutput::SourcePipeHasMore(batch) => {
-                    return self.pipe_step(&input_ctx, thread_id, local, lane, 0, Some(batch));
+                    return self.pipe_step(input_ctx, thread_id, local, lane, 0, Some(batch));
                 }
                 other => {
                     return violation::<T>(format!("invalid source output: {}", other.label()))
@@ -705,7 +726,7 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
                 local.draining += 1;
                 continue;
             }
-            let drain_out = self.pipes[drain_id].drain(&input_ctx, thread_id)?;
+            let drain_out = self.pipes[drain_id].drain(input_ctx, thread_id)?;
 
             if local.yielded {
                 if !matches!(drain_out, OpOutput::PipeYieldBack) {
@@ -726,7 +747,7 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
                 OpOutput::Blocked(resumer) => return Ok(OpOutput::Blocked(resumer)),
                 OpOutput::SourcePipeHasMore(batch) => {
                     return self.pipe_step(
-                        &input_ctx,
+                        input_ctx,
                         thread_id,
                         local,
                         lane,
@@ -738,7 +759,7 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
                     local.draining += 1;
                     if let Some(batch) = batch {
                         return self.pipe_step(
-                            &input_ctx,
+                            input_ctx,
                             thread_id,
                             local,
                             lane,

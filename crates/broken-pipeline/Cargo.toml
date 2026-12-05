@@ -24,3 +24,7 @@ arrow-schema = { version = "58", optional = true }
 [[test]]
 name = "arrow_traits_tests"
 required-features = ["arrow"]
+
+[[bench]]
+name = "lane_scaling"
+harness = false

@@ -80,6 +80,35 @@ impl<T: ScheduleTypes> TaskGroupHandle<T> {
     pub fn detach(mut self) {
         self.detached = true;
     }
+
+    /// A cancel handle for the group that does not own it (see
+    /// [`TaskGroupHandle::cancel`]).
+    pub(crate) fn canceller(&self) -> Canceller<T> {
+        Canceller(Weak::clone(&self.core))
+    }
+
+    /// Calls `watcher` once the group completes (at once if it has), with whether it
+    /// finished: `Ok(TaskStatus::Finished)`.
+    pub(crate) fn on_complete(&self, watcher: impl FnOnce(bool) + Send + 'static) {
+        self.completion.watch(Box::new(watcher));
+    }
+}
+
+/// Cancels a group without owning it.
+pub(crate) struct Canceller<T: ScheduleTypes>(Weak<GroupCore<T>>);
+
+impl<T: ScheduleTypes> Canceller<T> {
+    pub(crate) fn cancel(&self) {
+        if let Some(core) = self.0.upgrade() {
+            core.cancel();
+        }
+    }
+}
+
+impl<T: ScheduleTypes> Clone for Canceller<T> {
+    fn clone(&self) -> Self {
+        Self(Weak::clone(&self.0))
+    }
 }
 
 impl<T: ScheduleTypes> Drop for TaskGroupHandle<T> {
@@ -90,17 +119,53 @@ impl<T: ScheduleTypes> Drop for TaskGroupHandle<T> {
     }
 }
 
+type Watcher = Box<dyn FnOnce(bool) + Send>;
+
 struct Completion<T: ScheduleTypes> {
     result: Mutex<Option<BpResult<TaskStatus, T>>>,
     done: Condvar,
+    /// Called on completion with whether the group finished. Once it has completed,
+    /// holds that flag instead, for watchers that come later.
+    watchers: Mutex<Result<Vec<Watcher>, bool>>,
 }
 
 impl<T: ScheduleTypes> Completion<T> {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            done: Condvar::new(),
+            watchers: Mutex::new(Ok(Vec::new())),
+        }
+    }
+
     fn complete(&self, result: BpResult<TaskStatus, T>) {
-        let mut slot = self.result.lock().expect("completion mutex poisoned");
-        if slot.is_none() {
+        let finished = matches!(&result, Ok(status) if status.is_finished());
+        {
+            let mut slot = self.result.lock().expect("completion mutex poisoned");
+            if slot.is_some() {
+                return;
+            }
             *slot = Some(result);
             self.done.notify_all();
+        }
+        let watchers = std::mem::replace(
+            &mut *self.watchers.lock().expect("watchers mutex poisoned"),
+            Err(finished),
+        );
+        for watcher in watchers.unwrap_or_default() {
+            watcher(finished);
+        }
+    }
+
+    fn watch(&self, watcher: Watcher) {
+        let mut watchers = self.watchers.lock().expect("watchers mutex poisoned");
+        match &mut *watchers {
+            Ok(pending) => pending.push(watcher),
+            Err(finished) => {
+                let finished = *finished;
+                drop(watchers);
+                watcher(finished);
+            }
         }
     }
 
@@ -211,10 +276,7 @@ impl<T: ScheduleTypes> GroupCore<T> {
                 tasks: (0..num_tasks).map(|_| Mutex::new(Vec::new())).collect(),
                 continuation: Mutex::new(Vec::new()),
             }),
-            completion: Arc::new(Completion {
-                result: Mutex::new(None),
-                done: Condvar::new(),
-            }),
+            completion: Arc::new(Completion::new()),
         })
     }
 

@@ -44,7 +44,7 @@ pub mod sequential_coro_scheduler;
 pub mod traits;
 
 pub use async_dual_pool_scheduler::AsyncDualPoolScheduler;
-pub use driver::run_pipeline;
+pub use driver::{run_pipeline, run_pipeline_with, CancellationToken};
 pub use group::TaskGroupHandle;
 pub use naive_parallel_scheduler::NaiveParallelScheduler;
 pub use parallel_coro_scheduler::ParallelCoroScheduler;

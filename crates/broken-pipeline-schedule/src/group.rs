@@ -381,6 +381,20 @@ impl<T: ScheduleTypes> GroupCore<T> {
         self.completion.complete(Err(T::from_schedule_error(error)));
     }
 
+    /// Runs `drive`, which drives units of the group on a thread of the scheduler.
+    ///
+    /// A task or continuation that panics fails its unit ([`GroupCore::run_unit`]
+    /// catches the panic). A panic that escapes the scheduler's own code anyway, from
+    /// user code it runs outside any step (a `Drop` impl of a value the group lets
+    /// go of, or [`ScheduleTypes::from_schedule_error`]), would leave the unit, and so
+    /// the group, never done: it fails the group with
+    /// [`ScheduleError::TaskGroupThreadPanicked`] instead.
+    pub(crate) fn guard(&self, drive: impl FnOnce()) {
+        if catch_unwind(AssertUnwindSafe(drive)).is_err() {
+            self.fail(ScheduleError::TaskGroupThreadPanicked);
+        }
+    }
+
     /// Stops the group: every later step reports `Cancelled`, and parked units are
     /// woken so that they take that step.
     pub(crate) fn cancel(&self) {
@@ -666,14 +680,16 @@ impl<T: ScheduleTypes> AsyncGroup<T> {
         let on_own_lane = lane.is_none();
         let lane = lane.unwrap_or_else(|| Lane::for_hint(self.core.hint(unit)));
         let driver = Arc::clone(self);
-        self.executor
-            .submit(lane, Box::new(move || driver.drive(unit, on_own_lane)));
+        self.executor.submit(
+            lane,
+            Box::new(move || driver.core.guard(|| driver.drive(unit, on_own_lane))),
+        );
     }
 
     /// Runs steps of `unit`. Consecutive `Continue` steps run in place, up to the
     /// executor's budget, but only on the unit's own lane: the step after the one a
     /// `Yield` moved to the IO lane goes back to its own lane.
-    fn drive(self: Arc<Self>, unit: Unit, on_own_lane: bool) {
+    fn drive(self: &Arc<Self>, unit: Unit, on_own_lane: bool) {
         let mut budget = if on_own_lane {
             self.executor.inline_continue_budget()
         } else {

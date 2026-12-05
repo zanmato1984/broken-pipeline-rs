@@ -548,6 +548,48 @@ fn task_panic_is_reported_as_error() {
     }
 }
 
+/// Like `Types`, but its binding panics when asked to convert a task panic.
+struct PanickyBinding;
+
+impl PipelineTypes for PanickyBinding {
+    type Batch = i64;
+    type Error = String;
+    type Context = ();
+}
+
+impl ScheduleTypes for PanickyBinding {
+    fn from_schedule_error(error: ScheduleError) -> Self::Error {
+        if let ScheduleError::TaskPanicked { .. } = error {
+            panic!("cannot convert {error}");
+        }
+        error.to_string()
+    }
+}
+
+// A panic in user code a scheduler runs outside any step, here the binding's
+// conversion of a task panic it caught, escapes the scheduler's own code. The group
+// must fail with `TaskGroupThreadPanicked`, not stay unfinished forever.
+#[test]
+fn a_panic_outside_any_step_fails_the_group() {
+    fn run(name: &str, scheduler: impl Scheduler<PanickyBinding> + Send + 'static) {
+        let task = Task::new("Panicky", |_, _| -> BpResult<TaskStatus, PanickyBinding> {
+            panic!("kaboom")
+        });
+        let status = with_timeout(name, move || {
+            scheduler.schedule_and_wait(TaskGroup::new("G", task, 2), ())
+        });
+        assert_eq!(
+            status.err(),
+            Some(ScheduleError::TaskGroupThreadPanicked.to_string()),
+            "{name}"
+        );
+    }
+    run("naive", NaiveParallelScheduler::default());
+    run("async_dual_pool", AsyncDualPoolScheduler::new(4, 2));
+    run("parallel_coro", ParallelCoroScheduler::with_max_workers(4));
+    run("sequential_coro", SequentialCoroScheduler::default());
+}
+
 #[test]
 fn continuation_runs_after_all_tasks_and_may_block() {
     for (name, scheduler) in all_schedulers() {

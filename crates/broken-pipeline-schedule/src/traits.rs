@@ -1,6 +1,10 @@
+//! Scheduler error type, the [`ScheduleTypes`] binding, and protocol re-exports.
+
 use std::fmt;
 
+#[cfg(feature = "arrow")]
 use arrow_schema::ArrowError;
+#[cfg(feature = "arrow")]
 use broken_pipeline::traits::arrow::ArrowTypes;
 use broken_pipeline::PipelineTypes;
 
@@ -12,23 +16,49 @@ pub use broken_pipeline::{
     TaskHintType, TaskId, TaskStatus, ThreadId,
 };
 
+/// Errors raised by the schedule layer itself (as opposed to task errors).
+///
+/// They reach callers through [`ScheduleTypes::from_schedule_error`].
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum ScheduleError {
+    /// An awaiter was created without resumers.
     EmptyResumers {
+        /// Awaiter type name.
         awaiter: &'static str,
     },
+    /// An awaiter was created with `num_readies == 0`.
     InvalidReadyCount {
+        /// Awaiter type name.
         awaiter: &'static str,
+        /// The rejected count.
         num_readies: usize,
     },
+    /// An awaiter received a resumer created by a different scheduler.
     UnexpectedResumerType {
+        /// Awaiter type name.
         awaiter: &'static str,
+        /// Resumer type the awaiter requires.
         expected: &'static str,
     },
+    /// A task returned an awaiter created by a different scheduler.
     UnexpectedAwaiterType {
+        /// Awaiter type the scheduler requires.
         expected: &'static str,
     },
+    /// A scheduler-internal thread panicked.
     TaskGroupThreadPanicked,
+    /// A task or continuation panicked; the panic was caught.
+    TaskPanicked {
+        /// Task or continuation name.
+        task: String,
+        /// Panic message.
+        message: String,
+    },
+    /// The scheduler could not spawn its worker threads.
+    ThreadSpawnFailed {
+        /// OS error description.
+        reason: String,
+    },
 }
 
 impl fmt::Display for ScheduleError {
@@ -48,19 +78,31 @@ impl fmt::Display for ScheduleError {
                 write!(f, "unexpected awaiter type, expected {expected}")
             }
             Self::TaskGroupThreadPanicked => write!(f, "task group thread panicked"),
+            Self::TaskPanicked { task, message } => {
+                write!(f, "task '{task}' panicked: {message}")
+            }
+            Self::ThreadSpawnFailed { reason } => {
+                write!(f, "failed to spawn scheduler thread: {reason}")
+            }
         }
     }
 }
 
 impl std::error::Error for ScheduleError {}
 
+/// [`PipelineTypes`] that can be driven by the schedulers in this crate.
+///
+/// The only extra requirement is a way to turn a [`ScheduleError`] into the pipeline's
+/// error type.
 pub trait ScheduleTypes: PipelineTypes + 'static
 where
     Self::Error: Send + 'static,
 {
+    /// Converts a scheduler-local error into the pipeline error type.
     fn from_schedule_error(error: ScheduleError) -> Self::Error;
 }
 
+#[cfg(feature = "arrow")]
 impl ScheduleTypes for ArrowTypes {
     fn from_schedule_error(error: ScheduleError) -> Self::Error {
         ArrowError::ComputeError(error.to_string())

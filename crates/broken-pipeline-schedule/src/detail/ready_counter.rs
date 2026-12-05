@@ -1,0 +1,227 @@
+//! Shared readiness bookkeeping behind every awaiter in this crate.
+
+use std::sync::{Arc, Condvar, Mutex, Weak};
+
+use broken_pipeline::SharedResumer;
+
+use crate::traits::ScheduleError;
+
+/// Callback run once an awaiter becomes ready.
+pub type ReadyCallback = Box<dyn FnOnce() + Send + 'static>;
+
+/// Counts resumed resumers and wakes waiters once `num_readies` of them resumed.
+///
+/// Supports both blocking waits ([`ReadyCounter::wait`]) and event-driven
+/// continuations ([`ReadyCounter::on_ready`]), so schedulers never need to poll.
+pub(crate) struct ReadyCounter {
+    num_readies: usize,
+    state: Mutex<CounterState>,
+    ready: Condvar,
+}
+
+struct CounterState {
+    count: usize,
+    callbacks: Vec<ReadyCallback>,
+}
+
+impl ReadyCounter {
+    pub(crate) fn new(num_readies: usize) -> Self {
+        Self {
+            num_readies,
+            state: Mutex::new(CounterState {
+                count: 0,
+                callbacks: Vec::new(),
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn notify(&self) {
+        let callbacks = {
+            let mut state = self.state.lock().expect("ready counter mutex poisoned");
+            state.count += 1;
+            if state.count < self.num_readies {
+                return;
+            }
+            self.ready.notify_all();
+            std::mem::take(&mut state.callbacks)
+        };
+        for callback in callbacks {
+            callback();
+        }
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.state
+            .lock()
+            .expect("ready counter mutex poisoned")
+            .count
+            >= self.num_readies
+    }
+
+    pub(crate) fn wait(&self) {
+        let mut state = self.state.lock().expect("ready counter mutex poisoned");
+        while state.count < self.num_readies {
+            state = self
+                .ready
+                .wait(state)
+                .expect("ready counter mutex poisoned");
+        }
+    }
+
+    pub(crate) fn on_ready(&self, callback: ReadyCallback) {
+        {
+            let mut state = self.state.lock().expect("ready counter mutex poisoned");
+            if state.count < self.num_readies {
+                state.callbacks.push(callback);
+                return;
+            }
+        }
+        callback();
+    }
+}
+
+/// Crate-internal view of an awaiter type that schedulers can wait on.
+pub(crate) trait NotifyingAwaiter: std::any::Any {
+    const NAME: &'static str;
+    fn register(&self, callback: ReadyCallback);
+    fn block(&self);
+}
+
+/// Downcasts `awaiter` to `A`, reporting a typed error if the task used an awaiter from
+/// another scheduler.
+pub(crate) fn downcast<A: NotifyingAwaiter>(
+    awaiter: &broken_pipeline::SharedAwaiter,
+) -> Result<&A, ScheduleError> {
+    awaiter
+        .as_any()
+        .downcast_ref::<A>()
+        .ok_or(ScheduleError::UnexpectedAwaiterType { expected: A::NAME })
+}
+
+/// Validates awaiter arguments shared by every awaiter type.
+pub(crate) fn validate(
+    awaiter: &'static str,
+    num_readies: usize,
+    resumers: &[SharedResumer],
+) -> Result<(), ScheduleError> {
+    if resumers.is_empty() {
+        return Err(ScheduleError::EmptyResumers { awaiter });
+    }
+    if num_readies == 0 {
+        return Err(ScheduleError::InvalidReadyCount {
+            awaiter,
+            num_readies,
+        });
+    }
+    Ok(())
+}
+
+/// Builds a weak notifier so that resumers never keep their awaiter alive.
+pub(crate) fn weak_notifier<A, F>(awaiter: &Arc<A>, counter: F) -> impl Fn() + Send + Sync
+where
+    A: Send + Sync + 'static,
+    F: Fn(&A) -> &ReadyCounter + Send + Sync + 'static,
+{
+    let weak: Weak<A> = Arc::downgrade(awaiter);
+    move || {
+        if let Some(awaiter) = weak.upgrade() {
+            counter(&awaiter).notify();
+        }
+    }
+}
+
+/// Defines an awaiter type that only accepts one concrete resumer type.
+macro_rules! define_awaiter {
+    ($(#[$meta:meta])* $name:ident, $resumer:ty) => {
+        $(#[$meta])*
+        pub struct $name {
+            resumers: Vec<broken_pipeline::SharedResumer>,
+            counter: $crate::detail::ready_counter::ReadyCounter,
+        }
+
+        impl $name {
+            /// Creates an awaiter that becomes ready once `num_readies` of `resumers`
+            /// have been resumed.
+            ///
+            /// Fails if `resumers` is empty, `num_readies` is zero, or a resumer is
+            /// not a
+            #[doc = concat!("[`", stringify!($resumer), "`].")]
+            pub fn new(
+                num_readies: usize,
+                resumers: Vec<broken_pipeline::SharedResumer>,
+            ) -> Result<std::sync::Arc<Self>, $crate::traits::ScheduleError> {
+                $crate::detail::ready_counter::validate(stringify!($name), num_readies, &resumers)?;
+                for resumer in &resumers {
+                    if resumer.as_any().downcast_ref::<$resumer>().is_none() {
+                        return Err($crate::traits::ScheduleError::UnexpectedResumerType {
+                            awaiter: stringify!($name),
+                            expected: stringify!($resumer),
+                        });
+                    }
+                }
+
+                let awaiter = std::sync::Arc::new(Self {
+                    resumers,
+                    counter: $crate::detail::ready_counter::ReadyCounter::new(num_readies),
+                });
+                for resumer in &awaiter.resumers {
+                    let resumer = resumer
+                        .as_any()
+                        .downcast_ref::<$resumer>()
+                        .expect("resumer type checked above");
+                    resumer.add_callback($crate::detail::ready_counter::weak_notifier(
+                        &awaiter,
+                        |awaiter: &Self| &awaiter.counter,
+                    ));
+                }
+                Ok(awaiter)
+            }
+
+            /// Blocks the calling thread until the awaiter is ready.
+            pub fn wait(&self) {
+                self.counter.wait();
+            }
+
+            /// Returns whether enough resumers have been resumed.
+            pub fn is_ready(&self) -> bool {
+                self.counter.is_ready()
+            }
+
+            /// Runs `callback` once the awaiter is ready (immediately if it already
+            /// is). The callback runs on the thread that resumes the last required
+            /// resumer, so it should only hand work off (for example, enqueue a task).
+            pub fn on_ready<F>(&self, callback: F)
+            where
+                F: FnOnce() + Send + 'static,
+            {
+                self.counter.on_ready(Box::new(callback));
+            }
+
+            /// The resumers this awaiter waits on.
+            pub fn resumers(&self) -> &[broken_pipeline::SharedResumer] {
+                &self.resumers
+            }
+        }
+
+        impl broken_pipeline::Awaiter for $name {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        impl $crate::detail::ready_counter::NotifyingAwaiter for $name {
+            const NAME: &'static str = stringify!($name);
+
+            fn register(&self, callback: $crate::detail::ReadyCallback) {
+                self.counter.on_ready(callback);
+            }
+
+            fn block(&self) {
+                self.counter.wait();
+            }
+        }
+    };
+}
+
+pub(crate) use define_awaiter;

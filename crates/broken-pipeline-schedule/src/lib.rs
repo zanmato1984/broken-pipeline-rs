@@ -1,12 +1,43 @@
+//! Ready-made schedulers for [`broken_pipeline`] task groups.
+//!
+//! | Scheduler | Threads | `TaskHint` | Blocked tasks |
+//! |---|---|---|---|
+//! | [`AsyncDualPoolScheduler`] | shared CPU + IO pools | honored; `Yield` hops to IO | re-submitted by resumer callback |
+//! | [`ParallelCoroScheduler`] | per-group pool, `min(tasks, cores)` | ignored | re-queued by resumer callback |
+//! | [`SequentialCoroScheduler`] | one per group | ignored | re-queued by resumer callback |
+//! | [`NaiveParallelScheduler`] | one per task instance | ignored | thread parks on a condvar |
+//!
+//! Every scheduler follows the same flow:
+//!
+//! 1. `make_task_context(context)` builds a [`broken_pipeline::TaskContext`] whose
+//!    resumer/awaiter factories match the scheduler.
+//! 2. `schedule_task_group(group, ctx)` starts the group and returns a
+//!    [`TaskGroupHandle`].
+//! 3. `wait_task_group(handle)` returns the first task error, else `Cancelled` if a
+//!    task was cancelled, else the continuation's result (`Finished` without one).
+//!
+//! When a task fails, the scheduler stops invoking its sibling task instances (they
+//! are reported as `Cancelled`). Task panics are caught and reported as
+//! [`ScheduleError::TaskPanicked`].
+//!
+//! The Apache Arrow binding ([`ScheduleTypes`] for
+//! `broken_pipeline::traits::arrow::ArrowTypes`) is behind the default `arrow`
+//! feature.
+
+#![warn(missing_docs)]
+
 pub mod async_dual_pool_scheduler;
 pub mod detail;
+mod group;
 pub mod naive_parallel_scheduler;
 pub mod parallel_coro_scheduler;
+mod pool;
 pub mod sequential_coro_scheduler;
 pub mod traits;
 
 pub use async_dual_pool_scheduler::AsyncDualPoolScheduler;
-pub use naive_parallel_scheduler::{NaiveParallelScheduler, TaskGroupHandle};
+pub use group::TaskGroupHandle;
+pub use naive_parallel_scheduler::NaiveParallelScheduler;
 pub use parallel_coro_scheduler::ParallelCoroScheduler;
 pub use sequential_coro_scheduler::SequentialCoroScheduler;
 pub use traits::*;

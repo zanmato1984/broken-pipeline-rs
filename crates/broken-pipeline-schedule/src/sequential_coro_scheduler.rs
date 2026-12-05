@@ -1,19 +1,29 @@
+//! Single-threaded, deterministic scheduler.
+
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use broken_pipeline::{BpResult, SharedResumer, TaskContext, TaskGroup, TaskStatus};
+use broken_pipeline::{BpResult, SharedAwaiter, SharedResumer, TaskContext, TaskGroup, TaskStatus};
 
+use crate::async_dual_pool_scheduler::on_ready;
 use crate::detail::{SingleThreadAwaiter, SingleThreadResumer};
-use crate::naive_parallel_scheduler::{
-    run_task_group, wait_handle, wait_single_thread_ready, TaskGroupHandle,
-};
+use crate::group::{AsyncGroup, Executor, GroupCore, Lane, TaskGroupHandle};
+use crate::pool::{Job, WorkerPool};
 use crate::traits::ScheduleTypes;
 
+/// Runs all task instances of a group on one driver thread, round-robin.
+///
+/// Every step (including after `Continue` and `Yield`) re-queues the task instance
+/// behind the others, so task instances that wait on each other with `Continue` still
+/// make progress. `Blocked` parks the task on a [`SingleThreadAwaiter`]; the driver
+/// thread sleeps while nothing is ready. Useful for tests and debugging because task
+/// steps never overlap.
 #[derive(Clone)]
 pub struct SequentialCoroScheduler<T: ScheduleTypes>
 where
     T::Error: Send + 'static,
 {
+    record_statuses: bool,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -23,8 +33,23 @@ where
 {
     fn default() -> Self {
         Self {
+            record_statuses: false,
             _marker: PhantomData,
         }
+    }
+}
+
+struct DriverThread {
+    pool: WorkerPool,
+}
+
+impl Executor for DriverThread {
+    fn submit(&self, _lane: Lane, job: Job) {
+        self.pool.submit(job);
+    }
+
+    fn inline_continue_budget(&self) -> usize {
+        0
     }
 }
 
@@ -32,40 +57,58 @@ impl<T: ScheduleTypes> SequentialCoroScheduler<T>
 where
     T::Error: Send + 'static,
 {
+    /// Records every status returned by every task step, exposed through
+    /// [`TaskGroupHandle::statuses`]. Intended for tests and debugging.
+    pub fn with_status_log(mut self) -> Self {
+        self.record_statuses = true;
+        self
+    }
+
+    /// Creates a task context whose resumers/awaiters this scheduler understands.
     pub fn make_task_context(&self, context: T::Context) -> TaskContext<T> {
         TaskContext::new(
             context,
             Arc::new(|| Ok(Arc::new(SingleThreadResumer::default()) as SharedResumer)),
             Arc::new(|resumers| {
                 SingleThreadAwaiter::new(1, resumers)
-                    .map(|awaiter| awaiter as Arc<dyn broken_pipeline::Awaiter>)
+                    .map(|awaiter| awaiter as SharedAwaiter)
                     .map_err(T::from_schedule_error)
             }),
         )
     }
 
+    /// Starts the group's driver thread and returns immediately.
     pub fn schedule_task_group(
         &self,
         group: TaskGroup<T>,
         task_ctx: TaskContext<T>,
     ) -> TaskGroupHandle<T> {
-        let statuses = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let statuses_clone = Arc::clone(&statuses);
-        let join_handle = std::thread::spawn(move || {
-            run_task_group(
-                group,
-                task_ctx,
-                Arc::new(wait_single_thread_ready::<T>),
-                statuses_clone,
-            )
-        });
-        TaskGroupHandle {
-            join_handle: Some(join_handle),
-            statuses,
+        match WorkerPool::new("bp-seq", 1) {
+            Ok(pool) => AsyncGroup::launch(
+                GroupCore::new(group, task_ctx, self.record_statuses),
+                Arc::new(DriverThread { pool }) as Arc<dyn Executor>,
+                on_ready::<SingleThreadAwaiter, T>,
+            ),
+            Err(error) => {
+                let core = GroupCore::new(group, task_ctx, self.record_statuses);
+                core.fail(error);
+                core.handle()
+            }
         }
     }
 
+    /// Waits for a group scheduled by this scheduler.
     pub fn wait_task_group(&self, handle: TaskGroupHandle<T>) -> BpResult<TaskStatus, T> {
-        wait_handle(handle)
+        handle.wait()
+    }
+
+    /// Schedules `group` with a fresh task context and waits for it.
+    pub fn schedule_and_wait(
+        &self,
+        group: TaskGroup<T>,
+        context: T::Context,
+    ) -> BpResult<TaskStatus, T> {
+        let ctx = self.make_task_context(context);
+        self.wait_task_group(self.schedule_task_group(group, ctx))
     }
 }

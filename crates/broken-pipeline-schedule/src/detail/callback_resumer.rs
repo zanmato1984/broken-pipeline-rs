@@ -1,3 +1,5 @@
+//! The `callback_resumer` primitive.
+
 use std::any::Any;
 use std::sync::Mutex;
 
@@ -5,6 +7,9 @@ use broken_pipeline::Resumer;
 
 type Callback = Box<dyn Fn() + Send + Sync + 'static>;
 
+/// Resumer that runs registered callbacks once when resumed.
+///
+/// Used by [`crate::NaiveParallelScheduler`] and [`crate::AsyncDualPoolScheduler`].
 #[derive(Default)]
 pub struct CallbackResumer {
     state: Mutex<State>,
@@ -17,6 +22,7 @@ struct State {
 }
 
 impl CallbackResumer {
+    /// Registers `callback`; runs it immediately if already resumed.
     pub fn add_callback<F>(&self, callback: F)
     where
         F: Fn() + Send + Sync + 'static,

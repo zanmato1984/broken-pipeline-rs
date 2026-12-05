@@ -1,15 +1,19 @@
+//! The `coro_resumer` primitive.
+
 use std::any::Any;
 
 use broken_pipeline::Resumer;
 
 use super::CallbackResumer;
 
+/// Resumer used by [`crate::ParallelCoroScheduler`] (paired with [`super::CoroAwaiter`]).
 #[derive(Default)]
 pub struct CoroResumer {
     inner: CallbackResumer,
 }
 
 impl CoroResumer {
+    /// Registers `callback`; runs it immediately if already resumed.
     pub fn add_callback<F>(&self, callback: F)
     where
         F: Fn() + Send + Sync + 'static,

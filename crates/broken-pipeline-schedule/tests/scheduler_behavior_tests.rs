@@ -1,0 +1,617 @@
+//! Behavioral guarantees of the schedulers, independent of Apache Arrow.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use broken_pipeline::{
+    compile, BpResult, Continuation, OpOutput, PipeOperator, Pipeline, PipelineChannel,
+    PipelineTypes, SharedResumer, SinkOperator, SourceOperator, Task, TaskContext, TaskGroup,
+    TaskHint, TaskHintType, TaskStatus, ThreadId,
+};
+use broken_pipeline_schedule::{
+    AsyncDualPoolScheduler, NaiveParallelScheduler, ParallelCoroScheduler, ScheduleError,
+    ScheduleTypes, SequentialCoroScheduler, TaskGroupHandle,
+};
+
+struct Types;
+
+impl PipelineTypes for Types {
+    type Batch = i64;
+    type Error = String;
+    type Context = ();
+}
+
+impl ScheduleTypes for Types {
+    fn from_schedule_error(error: ScheduleError) -> Self::Error {
+        error.to_string()
+    }
+}
+
+type Result<T> = BpResult<T, Types>;
+
+trait Scheduler: Send + Sync + 'static {
+    fn ctx(&self) -> TaskContext<Types>;
+    fn schedule(&self, group: TaskGroup<Types>, ctx: TaskContext<Types>) -> TaskGroupHandle<Types>;
+    /// Whether different task instances of a group can run at the same time.
+    fn parallel(&self) -> bool;
+
+    fn run(&self, group: TaskGroup<Types>) -> Result<TaskStatus> {
+        let handle = self.schedule(group, self.ctx());
+        handle.wait()
+    }
+}
+
+macro_rules! impl_scheduler {
+    ($ty:ty, $parallel:expr) => {
+        impl Scheduler for $ty {
+            fn ctx(&self) -> TaskContext<Types> {
+                self.make_task_context(())
+            }
+            fn schedule(
+                &self,
+                group: TaskGroup<Types>,
+                ctx: TaskContext<Types>,
+            ) -> TaskGroupHandle<Types> {
+                self.schedule_task_group(group, ctx)
+            }
+            fn parallel(&self) -> bool {
+                $parallel
+            }
+        }
+    };
+}
+
+impl_scheduler!(NaiveParallelScheduler<Types>, true);
+impl_scheduler!(AsyncDualPoolScheduler<Types>, true);
+impl_scheduler!(ParallelCoroScheduler<Types>, true);
+impl_scheduler!(SequentialCoroScheduler<Types>, false);
+
+fn all_schedulers() -> Vec<(&'static str, Box<dyn Scheduler>)> {
+    vec![
+        (
+            "naive",
+            Box::new(NaiveParallelScheduler::<Types>::default()),
+        ),
+        (
+            "async_dual_pool",
+            Box::new(AsyncDualPoolScheduler::<Types>::new(4, 2)),
+        ),
+        (
+            "parallel_coro",
+            Box::new(ParallelCoroScheduler::<Types>::default()),
+        ),
+        (
+            "sequential_coro",
+            Box::new(SequentialCoroScheduler::<Types>::default()),
+        ),
+    ]
+}
+
+/// Runs `f` on another thread and fails the test instead of hanging forever.
+fn with_timeout<R: Send + 'static>(name: &str, f: impl FnOnce() -> R + Send + 'static) -> R {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(20))
+        .unwrap_or_else(|_| panic!("{name}: timed out (scheduler hang)"))
+}
+
+fn current_thread_name() -> String {
+    thread::current().name().unwrap_or("<unnamed>").to_string()
+}
+
+/// Tracks how many task instances are inside a step at once.
+#[derive(Default)]
+struct Occupancy {
+    inside: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl Occupancy {
+    /// Enters, waits (bounded by `deadline`) until `target` instances are inside, then
+    /// leaves.
+    fn rendezvous(&self, target: usize, deadline: Instant) {
+        let now = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        while self.peak.load(Ordering::SeqCst) < target && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        self.inside.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn parallel_schedulers_run_task_instances_concurrently() {
+    for (name, scheduler) in all_schedulers() {
+        if !scheduler.parallel() {
+            continue;
+        }
+        let occupancy = Arc::new(Occupancy::default());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let task_occupancy = Arc::clone(&occupancy);
+        let task = Task::new("Rendezvous", move |_, _| {
+            task_occupancy.rendezvous(2, deadline);
+            Ok(TaskStatus::Finished)
+        });
+        let status = with_timeout(name, move || scheduler.run(TaskGroup::new("G", task, 2)));
+        assert!(status.unwrap().is_finished(), "{name}");
+        assert_eq!(occupancy.peak.load(Ordering::SeqCst), 2, "{name}");
+    }
+}
+
+#[test]
+fn sequential_scheduler_never_overlaps_steps_and_round_robins_continues() {
+    let scheduler = SequentialCoroScheduler::<Types>::default();
+    let occupancy = Arc::new(Occupancy::default());
+    let released = Arc::new(AtomicBool::new(false));
+    let task_occupancy = Arc::clone(&occupancy);
+    let task_released = Arc::clone(&released);
+    // Task 0 spins with `Continue` until task 1 runs: this only terminates if the
+    // scheduler interleaves task instances on its single thread.
+    let task = Task::new("Spin", move |_, task_id| {
+        task_occupancy.rendezvous(1, Instant::now());
+        if task_id == 1 {
+            task_released.store(true, Ordering::SeqCst);
+            return Ok(TaskStatus::Finished);
+        }
+        if task_released.load(Ordering::SeqCst) {
+            Ok(TaskStatus::Finished)
+        } else {
+            Ok(TaskStatus::Continue)
+        }
+    });
+    let status = with_timeout("sequential", move || {
+        scheduler.run(TaskGroup::new("G", task, 2))
+    });
+    assert!(status.unwrap().is_finished());
+    assert_eq!(occupancy.peak.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn async_dual_pool_routes_by_hint_and_yield() {
+    let scheduler = AsyncDualPoolScheduler::<Types>::new(2, 1);
+    assert_eq!(scheduler.cpu_threads(), 2);
+    assert_eq!(scheduler.io_threads(), 1);
+
+    // CPU-hinted task: step 0 yields, step 1 must run on IO, step 2 back on CPU.
+    let threads = Arc::new(Mutex::new(Vec::new()));
+    let steps = Arc::new(AtomicUsize::new(0));
+    let task_threads = Arc::clone(&threads);
+    let task_steps = Arc::clone(&steps);
+    let task = Task::new("Yielding", move |_, _| {
+        task_threads.lock().unwrap().push(current_thread_name());
+        Ok(match task_steps.fetch_add(1, Ordering::SeqCst) {
+            0 => TaskStatus::Yield,
+            1 => TaskStatus::Continue,
+            _ => TaskStatus::Finished,
+        })
+    });
+    let status = scheduler
+        .schedule_and_wait(TaskGroup::new("G", task, 1), ())
+        .unwrap();
+    assert!(status.is_finished());
+    let threads = threads.lock().unwrap().clone();
+    assert!(threads[0].starts_with("bp-cpu-"), "{threads:?}");
+    assert!(threads[1].starts_with("bp-io-"), "{threads:?}");
+    assert!(threads[2].starts_with("bp-cpu-"), "{threads:?}");
+
+    // IO-hinted task runs on the IO pool, and so does an IO-hinted continuation.
+    let names = Arc::new(Mutex::new(HashSet::new()));
+    let task_names = Arc::clone(&names);
+    let task = Task::with_hint(
+        "Io",
+        move |_, _| {
+            task_names.lock().unwrap().insert(current_thread_name());
+            Ok(TaskStatus::Finished)
+        },
+        TaskHint {
+            kind: TaskHintType::Io,
+        },
+    );
+    let cont_names = Arc::clone(&names);
+    let continuation = Continuation::with_hint(
+        "IoCont",
+        move |_| {
+            cont_names.lock().unwrap().insert(current_thread_name());
+            Ok(TaskStatus::Finished)
+        },
+        TaskHint {
+            kind: TaskHintType::Io,
+        },
+    );
+    let group = TaskGroup::with_continuation("G", task, 4, continuation);
+    assert!(scheduler
+        .schedule_and_wait(group, ())
+        .unwrap()
+        .is_finished());
+    let names = names.lock().unwrap().clone();
+    assert!(
+        names.iter().all(|name| name.starts_with("bp-io-")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn async_dual_pool_bounds_concurrency_by_pool_size() {
+    let scheduler = AsyncDualPoolScheduler::<Types>::new(2, 1);
+    let occupancy = Arc::new(Occupancy::default());
+    let task_occupancy = Arc::clone(&occupancy);
+    let task = Task::new("Busy", move |_, _| {
+        task_occupancy.rendezvous(usize::MAX, Instant::now() + Duration::from_millis(20));
+        Ok(TaskStatus::Finished)
+    });
+    let status = with_timeout("async_dual_pool", move || {
+        scheduler.schedule_and_wait(TaskGroup::new("G", task, 6), ())
+    });
+    assert!(status.unwrap().is_finished());
+    assert_eq!(occupancy.peak.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn blocked_tasks_are_woken_by_resumers_without_polling() {
+    for (name, scheduler) in all_schedulers() {
+        const TASKS: usize = 8;
+        let resumers = Arc::new(Mutex::new(Vec::<SharedResumer>::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let task_resumers = Arc::clone(&resumers);
+        let task_calls = Arc::clone(&calls);
+        let blocked = Arc::new(Mutex::new(vec![false; TASKS]));
+        let task = Task::new("BlockOnce", move |ctx, task_id| {
+            task_calls.fetch_add(1, Ordering::SeqCst);
+            let mut blocked = blocked.lock().unwrap();
+            if blocked[task_id] {
+                return Ok(TaskStatus::Finished);
+            }
+            blocked[task_id] = true;
+            let resumer = ctx.make_resumer()?;
+            let awaiter = ctx.make_awaiter(vec![Arc::clone(&resumer)])?;
+            task_resumers.lock().unwrap().push(resumer);
+            Ok(TaskStatus::Blocked(awaiter))
+        });
+        let handle = scheduler.schedule(TaskGroup::new("G", task, TASKS), scheduler.ctx());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while resumers.lock().unwrap().len() < TASKS {
+            assert!(Instant::now() < deadline, "{name}: tasks never blocked");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Give a polling scheduler the chance to re-run blocked tasks.
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            TASKS,
+            "{name}: blocked task re-run"
+        );
+        assert!(!handle.is_done(), "{name}");
+
+        for resumer in resumers.lock().unwrap().iter() {
+            resumer.resume();
+        }
+        let status = with_timeout(name, move || handle.wait());
+        assert!(status.unwrap().is_finished(), "{name}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2 * TASKS, "{name}");
+    }
+}
+
+#[test]
+fn task_error_stops_siblings_and_is_reported() {
+    for (name, scheduler) in all_schedulers() {
+        let sibling_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&sibling_calls);
+        // Siblings would spin forever; the group only completes because the scheduler
+        // stops invoking them after task 0 fails.
+        let task = Task::new("FailFast", move |_, task_id| {
+            if task_id == 0 {
+                return Err("boom".to_string());
+            }
+            calls.fetch_add(1, Ordering::SeqCst);
+            thread::yield_now();
+            Ok(TaskStatus::Continue)
+        });
+        let error = with_timeout(name, move || scheduler.run(TaskGroup::new("G", task, 4)))
+            .expect_err("error must surface");
+        assert_eq!(error, "boom", "{name}");
+    }
+}
+
+#[test]
+fn task_panic_is_reported_as_error() {
+    for (name, scheduler) in all_schedulers() {
+        let task = Task::new("Panicky", |_, task_id| {
+            if task_id == 1 {
+                panic!("kaboom");
+            }
+            Ok(TaskStatus::Finished)
+        });
+        let error = with_timeout(name, move || scheduler.run(TaskGroup::new("G", task, 3)))
+            .expect_err("panic must surface");
+        assert!(
+            error.contains("Panicky") && error.contains("kaboom"),
+            "{name}: {error}"
+        );
+    }
+}
+
+#[test]
+fn continuation_runs_after_all_tasks_and_may_block() {
+    for (name, scheduler) in all_schedulers() {
+        let finished = Arc::new(AtomicUsize::new(0));
+        let task_finished = Arc::clone(&finished);
+        let task = Task::new("Count", move |_, _| {
+            task_finished.fetch_add(1, Ordering::SeqCst);
+            Ok(TaskStatus::Finished)
+        });
+        let cont_finished = Arc::clone(&finished);
+        let blocked_once = Arc::new(AtomicBool::new(false));
+        let continuation = Continuation::new("Cont", move |ctx| {
+            assert_eq!(cont_finished.load(Ordering::SeqCst), 5);
+            if blocked_once.swap(true, Ordering::SeqCst) {
+                return Ok(TaskStatus::Finished);
+            }
+            let resumer = ctx.make_resumer()?;
+            let awaiter = ctx.make_awaiter(vec![Arc::clone(&resumer)])?;
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(10));
+                resumer.resume();
+            });
+            Ok(TaskStatus::Blocked(awaiter))
+        });
+        let group = TaskGroup::with_continuation("G", task, 5, continuation);
+        let handle = scheduler.schedule(group, scheduler.ctx());
+        let statuses_handle_done = with_timeout(name, move || {
+            let status = handle.wait();
+            status.map(|status| status.is_finished())
+        });
+        assert!(statuses_handle_done.unwrap(), "{name}");
+    }
+}
+
+#[test]
+fn empty_group_runs_only_the_continuation() {
+    for (name, scheduler) in all_schedulers() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let cont_ran = Arc::clone(&ran);
+        let task = Task::new("Never", |_, _| -> Result<TaskStatus> {
+            panic!("no task instance should run")
+        });
+        let continuation = Continuation::new("Cont", move |_| {
+            cont_ran.store(true, Ordering::SeqCst);
+            Ok(TaskStatus::Finished)
+        });
+        let group = TaskGroup::with_continuation("G", task, 0, continuation);
+        let status = with_timeout(name, move || scheduler.run(group));
+        assert!(status.unwrap().is_finished(), "{name}");
+        assert!(ran.load(Ordering::SeqCst), "{name}");
+    }
+}
+
+fn logging_schedulers() -> Vec<(&'static str, Box<dyn Scheduler>)> {
+    vec![
+        (
+            "naive",
+            Box::new(NaiveParallelScheduler::<Types>::default().with_status_log()),
+        ),
+        (
+            "async_dual_pool",
+            Box::new(AsyncDualPoolScheduler::<Types>::new(4, 2).with_status_log()),
+        ),
+        (
+            "parallel_coro",
+            Box::new(ParallelCoroScheduler::<Types>::default().with_status_log()),
+        ),
+        (
+            "sequential_coro",
+            Box::new(SequentialCoroScheduler::<Types>::default().with_status_log()),
+        ),
+    ]
+}
+
+#[test]
+fn statuses_are_empty_unless_status_log_is_enabled() {
+    for (name, scheduler) in all_schedulers() {
+        let task = Task::new("Once", |_, _| Ok(TaskStatus::Finished));
+        let handle = scheduler.schedule(TaskGroup::new("G", task, 2), scheduler.ctx());
+        let handle = with_timeout(name, move || {
+            while !handle.is_done() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            handle
+        });
+        assert!(handle.statuses().is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn statuses_are_reported_in_task_order_then_continuation() {
+    for (name, scheduler) in logging_schedulers() {
+        let steps = Arc::new(Mutex::new(vec![0usize; 3]));
+        let task = Task::new("TwoSteps", move |_, task_id| {
+            let mut steps = steps.lock().unwrap();
+            steps[task_id] += 1;
+            Ok(if steps[task_id] == 1 {
+                TaskStatus::Continue
+            } else {
+                TaskStatus::Finished
+            })
+        });
+        let continuation = Continuation::new("Cont", |_| Ok(TaskStatus::Finished));
+        let group = TaskGroup::with_continuation("G", task, 3, continuation);
+        let handle = scheduler.schedule(group, scheduler.ctx());
+        let handle = with_timeout(name, move || {
+            while !handle.is_done() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            handle
+        });
+        let labels = handle
+            .statuses()
+            .iter()
+            .map(TaskStatus::label)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            ["CONTINUE", "FINISHED", "CONTINUE", "FINISHED", "CONTINUE", "FINISHED", "FINISHED"],
+            "{name}"
+        );
+        assert!(handle.wait().unwrap().is_finished(), "{name}");
+    }
+}
+
+#[test]
+fn awaiter_from_another_scheduler_is_rejected() {
+    let foreign = NaiveParallelScheduler::<Types>::default().make_task_context(());
+    let scheduler = AsyncDualPoolScheduler::<Types>::new(1, 1);
+    let task = Task::new("Foreign", move |_, _| {
+        let resumer = foreign.make_resumer()?;
+        let awaiter = foreign.make_awaiter(vec![resumer])?;
+        Ok(TaskStatus::Blocked(awaiter))
+    });
+    let error = with_timeout("async_dual_pool", move || {
+        scheduler.schedule_and_wait(TaskGroup::new("G", task, 1), ())
+    })
+    .expect_err("foreign awaiter must be rejected");
+    assert!(error.contains("FutureAwaiter"), "{error}");
+}
+
+// ---------------------------------------------------------------------------------
+// End to end: a compiled pipeline driven by every scheduler.
+
+struct RangeSource {
+    per_lane: i64,
+    next: Vec<AtomicI64>,
+}
+
+impl SourceOperator<Types> for RangeSource {
+    fn name(&self) -> &str {
+        "RangeSource"
+    }
+
+    fn source(&self, _ctx: &TaskContext<Types>, thread_id: ThreadId) -> Result<OpOutput<i64>> {
+        let value = self.next[thread_id].fetch_add(1, Ordering::SeqCst);
+        if value < self.per_lane {
+            Ok(OpOutput::SourcePipeHasMore(value))
+        } else {
+            Ok(OpOutput::Finished(None))
+        }
+    }
+}
+
+/// Doubles every batch. Batches divisible by 10 go through the yield handshake first
+/// (as an operator about to spill would): `PipeYield`, then `PipeYieldBack` on the
+/// next re-entry, then the doubled batch on the re-entry after that.
+struct DoubleWithYield {
+    lanes: Mutex<Vec<YieldState>>,
+}
+
+#[derive(Clone, Copy)]
+enum YieldState {
+    Idle,
+    Yielded(i64),
+    Ready(i64),
+}
+
+impl PipeOperator<Types> for DoubleWithYield {
+    fn name(&self) -> &str {
+        "DoubleWithYield"
+    }
+
+    fn pipe(
+        &self,
+        _ctx: &TaskContext<Types>,
+        thread_id: ThreadId,
+        input: Option<i64>,
+    ) -> Result<OpOutput<i64>> {
+        let mut lanes = self.lanes.lock().unwrap();
+        let lane = &mut lanes[thread_id];
+        Ok(match (input, *lane) {
+            (Some(value), YieldState::Idle) if value % 10 == 0 => {
+                *lane = YieldState::Yielded(value);
+                OpOutput::PipeYield
+            }
+            (Some(value), YieldState::Idle) => OpOutput::PipeEven(value * 2),
+            (None, YieldState::Yielded(value)) => {
+                *lane = YieldState::Ready(value);
+                OpOutput::PipeYieldBack
+            }
+            (None, YieldState::Ready(value)) => {
+                *lane = YieldState::Idle;
+                OpOutput::PipeEven(value * 2)
+            }
+            (None, YieldState::Idle) => OpOutput::PipeSinkNeedsMore,
+            (Some(_), _) => return Err("input while a yield is pending".to_string()),
+        })
+    }
+}
+
+/// Sums batches; applies backpressure (Blocked) on every 7th batch.
+struct SummingSink {
+    sum: AtomicI64,
+    count: AtomicUsize,
+}
+
+impl SinkOperator<Types> for SummingSink {
+    fn name(&self) -> &str {
+        "SummingSink"
+    }
+
+    fn sink(
+        &self,
+        ctx: &TaskContext<Types>,
+        _thread_id: ThreadId,
+        input: Option<i64>,
+    ) -> Result<OpOutput<i64>> {
+        let Some(value) = input else {
+            return Ok(OpOutput::PipeSinkNeedsMore);
+        };
+        self.sum.fetch_add(value, Ordering::SeqCst);
+        if self.count.fetch_add(1, Ordering::SeqCst) % 7 == 6 {
+            let resumer = ctx.make_resumer()?;
+            let wake = Arc::clone(&resumer);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1));
+                wake.resume();
+            });
+            return Ok(OpOutput::Blocked(resumer));
+        }
+        Ok(OpOutput::PipeSinkNeedsMore)
+    }
+}
+
+#[test]
+fn compiled_pipeline_runs_to_completion_on_every_scheduler() {
+    const DOP: usize = 4;
+    const PER_LANE: i64 = 50;
+    for (name, scheduler) in all_schedulers() {
+        let source = Arc::new(RangeSource {
+            per_lane: PER_LANE,
+            next: (0..DOP).map(|_| AtomicI64::new(0)).collect(),
+        });
+        let pipe = Arc::new(DoubleWithYield {
+            lanes: Mutex::new(vec![YieldState::Idle; DOP]),
+        });
+        let sink = Arc::new(SummingSink {
+            sum: AtomicI64::new(0),
+            count: AtomicUsize::new(0),
+        });
+        let pipeline = Pipeline::<Types>::new(
+            "E2E",
+            vec![PipelineChannel::new(source, vec![pipe])],
+            sink.clone(),
+        );
+        let exec = compile(&pipeline, DOP);
+        let group = exec.pipelinexes()[0].pipe_exec().task_group();
+        let status = with_timeout(name, move || scheduler.run(group));
+        assert!(status.unwrap().is_finished(), "{name}");
+        let expected = DOP as i64 * (0..PER_LANE).map(|v| v * 2).sum::<i64>();
+        assert_eq!(sink.sum.load(Ordering::SeqCst), expected, "{name}");
+        assert_eq!(
+            sink.count.load(Ordering::SeqCst),
+            DOP * PER_LANE as usize,
+            "{name}"
+        );
+    }
+}

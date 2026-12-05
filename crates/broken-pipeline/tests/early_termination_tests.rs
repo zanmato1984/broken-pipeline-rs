@@ -20,11 +20,17 @@
 //! for backends: `broken-pipeline-schedule/tests/early_termination_tests.rs` has one,
 //! and runs whole pipelines on every bundled scheduler.
 
+// Without the `send` feature resumers and contexts are not `Send`, so neither is what
+// holds them, yet the API keeps it in an `Arc`.
+#![cfg_attr(not(feature = "send"), allow(clippy::arc_with_non_send_sync))]
+
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "send")]
 use std::thread;
+#[cfg(feature = "send")]
 use std::time::{Duration, Instant};
 
 use broken_pipeline::{
@@ -483,6 +489,7 @@ fn context(query: &Arc<Query>) -> TaskContext<Types> {
 }
 
 const MAX_ROUNDS: usize = 10_000;
+#[cfg(feature = "send")]
 const MAX_STEPS: usize = 100_000;
 
 /// Steps the lanes of `stage` round-robin on this thread, as a single-threaded scheduler
@@ -527,6 +534,8 @@ fn run_round_robin(
     );
 }
 
+// Lanes on threads of their own need the `send` feature.
+#[cfg(feature = "send")]
 /// Runs each lane of `stage` on a thread of its own, as a thread-per-lane scheduler
 /// would; a blocked lane waits until a resumer it waits on is resumed. Panics if a lane
 /// errs, is cancelled, or does not finish within `MAX_STEPS` steps.
@@ -568,6 +577,7 @@ const LIMIT_SCOPE: Scope = 0;
 // dop > 1: the lanes share the LIMIT, so they count against one limit and share its
 // flag. Each lane runs on a thread of its own; every lane's source sees the flag,
 // whichever lane set it, and the drains run as usual.
+#[cfg(feature = "send")]
 #[test]
 fn lanes_share_the_flag() {
     const DOP: usize = 4;

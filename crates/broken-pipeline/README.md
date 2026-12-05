@@ -6,11 +6,11 @@ It preserves the C++ layering around:
 - task/task-group scheduling contracts
 - source/pipe/sink operator protocols
 - pipeline compilation with implicit-source stage splitting
-- the reference `PipeExec` runtime
+- the reference `PipeExec` runtime (per-task-instance state, fully parallel)
 
-The crate remains traits-oriented like the C++ core, and it now ships a first-class
-Arrow binding in `broken_pipeline::traits::arrow` for `RecordBatch`-based
-integrations.
+The crate is generic over `PipelineTypes` (batch, error and query-context types) and
+ships an Apache Arrow `RecordBatch` binding in `broken_pipeline::traits::arrow`
+behind the default `arrow` feature.
 
 ## Key modules
 
@@ -26,5 +26,5 @@ integrations.
 
 ```bash
 cargo test -p broken-pipeline
-cargo fmt --all
+cargo doc --open -p broken-pipeline
 ```

@@ -1,26 +1,60 @@
+//! The task protocol between a pipeline runtime and a scheduler.
+//!
+//! A [`Task`] is a small-step, re-entrant function: a scheduler calls it repeatedly
+//! until it returns [`TaskStatus::Finished`], [`TaskStatus::Cancelled`] or an error. A
+//! [`TaskGroup`] is `num_tasks` parallel instances of one task plus an optional
+//! [`Continuation`] that runs once after all of them finished.
+//!
+//! Blocking is expressed with scheduler-owned primitives instead of blocked threads:
+//! operators return a [`Resumer`] created by [`TaskContext::make_resumer`]; the task
+//! groups resumers into an [`Awaiter`] with [`TaskContext::make_awaiter`] and returns
+//! [`TaskStatus::Blocked`]; some event source later calls [`Resumer::resume`] and the
+//! scheduler runs the task again.
+
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::types::{BpResult, PipelineTypes, TaskId};
 
+/// Scheduler-owned wake-up primitive for a blocked operator.
+///
+/// Created through [`TaskContext::make_resumer`]. Whoever satisfies the awaited
+/// condition (an IO callback, another operator, ...) calls [`Resumer::resume`].
 pub trait Resumer: Any + Send + Sync {
+    /// Marks the resumer as resumed and wakes whatever waits on it. Idempotent.
     fn resume(&self);
+    /// Returns whether [`Resumer::resume`] has been called.
     fn is_resumed(&self) -> bool;
+    /// Downcasting hook so schedulers can recover their concrete resumer type.
     fn as_any(&self) -> &dyn Any;
 }
 
+/// Scheduler-owned wait handle for one or more resumers.
+///
+/// Opaque to Broken Pipeline: the scheduler that created it (through
+/// [`TaskContext::make_awaiter`]) decides how to wait on it.
 pub trait Awaiter: Any + Send + Sync {
+    /// Downcasting hook so schedulers can recover their concrete awaiter type.
     fn as_any(&self) -> &dyn Any;
 }
 
+/// Shared handle to a [`Resumer`].
 pub type SharedResumer = Arc<dyn Resumer>;
+/// Shared handle to an [`Awaiter`].
 pub type SharedAwaiter = Arc<dyn Awaiter>;
 
+/// Creates scheduler-specific resumers.
 pub type ResumerFactory<T> = Arc<dyn Fn() -> BpResult<SharedResumer, T> + Send + Sync + 'static>;
+/// Groups resumers into a scheduler-specific awaiter.
 pub type AwaiterFactory<T> =
     Arc<dyn Fn(Vec<SharedResumer>) -> BpResult<SharedAwaiter, T> + Send + Sync + 'static>;
 
+/// Per-group context handed to every task invocation: the query context plus the
+/// scheduler's resumer/awaiter factories.
+///
+/// Schedulers build it (for example with `make_task_context` in
+/// `broken-pipeline-schedule`); Broken Pipeline never constructs one itself.
 #[derive(Clone)]
 pub struct TaskContext<T: PipelineTypes> {
     context: Arc<T::Context>,
@@ -30,6 +64,7 @@ pub struct TaskContext<T: PipelineTypes> {
 }
 
 impl<T: PipelineTypes> TaskContext<T> {
+    /// Creates a context that owns `context`.
     pub fn new(
         context: T::Context,
         resumer_factory: ResumerFactory<T>,
@@ -43,6 +78,7 @@ impl<T: PipelineTypes> TaskContext<T> {
         }
     }
 
+    /// Creates a context sharing an existing query context.
     pub fn from_shared_context(
         context: Arc<T::Context>,
         resumer_factory: ResumerFactory<T>,
@@ -56,18 +92,25 @@ impl<T: PipelineTypes> TaskContext<T> {
         }
     }
 
+    /// The query-level context.
     pub fn context(&self) -> &T::Context {
         self.context.as_ref()
     }
 
+    /// A shared handle to the query-level context.
     pub fn shared_context(&self) -> Arc<T::Context> {
         Arc::clone(&self.context)
     }
 
+    /// Identity of the channel input currently being executed, if any.
+    ///
+    /// [`crate::PipeExec`] sets it for every operator callback: the channel's explicit
+    /// input id ([`crate::PipelineChannel::with_input_id`]) or its index in the stage.
     pub fn input_id(&self) -> Option<usize> {
         self.input_id
     }
 
+    /// Returns a copy of this context tagged with `input_id`.
     pub fn with_input_id(&self, input_id: usize) -> Self {
         Self {
             context: self.context.clone(),
@@ -77,45 +120,62 @@ impl<T: PipelineTypes> TaskContext<T> {
         }
     }
 
+    /// Creates a resumer understood by the current scheduler.
     pub fn make_resumer(&self) -> BpResult<SharedResumer, T> {
         (self.resumer_factory)()
     }
 
+    /// Groups `resumers` into an awaiter understood by the current scheduler.
     pub fn make_awaiter(&self, resumers: Vec<SharedResumer>) -> BpResult<SharedAwaiter, T> {
         (self.awaiter_factory)(resumers)
     }
 }
 
+/// What a task step reports back to the scheduler.
 #[derive(Clone)]
 pub enum TaskStatus {
+    /// Still runnable; invoke the task again (now or later).
     Continue,
+    /// Cannot make progress until the awaiter is ready; the scheduler must wait or
+    /// suspend on it and then invoke the task again.
     Blocked(SharedAwaiter),
+    /// The task asks for a scheduling point before its next step, typically before a
+    /// long synchronous (often IO-heavy) step such as spilling. A scheduler may run
+    /// the next step on another pool.
     Yield,
+    /// Completed successfully.
     Finished,
+    /// Cancelled, usually because a sibling task failed.
     Cancelled,
 }
 
 impl TaskStatus {
+    /// Whether this is [`TaskStatus::Continue`].
     pub fn is_continue(&self) -> bool {
         matches!(self, Self::Continue)
     }
 
+    /// Whether this is [`TaskStatus::Blocked`].
     pub fn is_blocked(&self) -> bool {
         matches!(self, Self::Blocked(_))
     }
 
+    /// Whether this is [`TaskStatus::Yield`].
     pub fn is_yield(&self) -> bool {
         matches!(self, Self::Yield)
     }
 
+    /// Whether this is [`TaskStatus::Finished`].
     pub fn is_finished(&self) -> bool {
         matches!(self, Self::Finished)
     }
 
+    /// Whether this is [`TaskStatus::Cancelled`].
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled)
     }
 
+    /// The awaiter of a [`TaskStatus::Blocked`] status.
     pub fn awaiter(&self) -> Option<&SharedAwaiter> {
         match self {
             Self::Blocked(awaiter) => Some(awaiter),
@@ -123,6 +183,7 @@ impl TaskStatus {
         }
     }
 
+    /// Upper-case name of the status, matching the C++ `ToString()`.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Continue => "CONTINUE",
@@ -140,14 +201,20 @@ impl fmt::Debug for TaskStatus {
     }
 }
 
+/// Kind of work a task mostly does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TaskHintType {
+    /// CPU-bound work (the default).
     Cpu,
+    /// IO-bound work, such as file reads/writes or network RPCs.
     Io,
 }
 
+/// Scheduling hint attached to a [`Task`] or [`Continuation`]; schedulers may use it
+/// to pick a CPU or IO pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TaskHint {
+    /// The kind of work.
     pub kind: TaskHintType,
 }
 
@@ -162,6 +229,12 @@ impl Default for TaskHint {
 type TaskFn<T> = dyn Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + Send + Sync + 'static;
 type ContinuationFn<T> = dyn Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + Send + Sync + 'static;
 
+/// A small-step, re-entrant task function.
+///
+/// The scheduler calls `func(ctx, task_id)` repeatedly until it returns `Finished`,
+/// `Cancelled` or an error. Each call should do a bounded amount of work and keep
+/// its progress in state indexed by `task_id`. A scheduler never runs the same
+/// `task_id` concurrently, but different task ids may run in parallel.
 pub struct Task<T: PipelineTypes> {
     name: String,
     func: Arc<TaskFn<T>>,
@@ -179,6 +252,7 @@ impl<T: PipelineTypes> Clone for Task<T> {
 }
 
 impl<T: PipelineTypes> Task<T> {
+    /// Creates a CPU-hinted task.
     pub fn new<F>(name: impl Into<String>, func: F) -> Self
     where
         F: Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + Send + Sync + 'static,
@@ -186,6 +260,7 @@ impl<T: PipelineTypes> Task<T> {
         Self::with_hint(name, func, TaskHint::default())
     }
 
+    /// Creates a task with an explicit scheduling hint.
     pub fn with_hint<F>(name: impl Into<String>, func: F, hint: TaskHint) -> Self
     where
         F: Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + Send + Sync + 'static,
@@ -197,19 +272,25 @@ impl<T: PipelineTypes> Task<T> {
         }
     }
 
+    /// Runs one step of task instance `task_id`.
     pub fn run(&self, ctx: &TaskContext<T>, task_id: TaskId) -> BpResult<TaskStatus, T> {
         (self.func)(ctx, task_id)
     }
 
+    /// Human-readable name (informational only).
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// Scheduling hint.
     pub fn hint(&self) -> TaskHint {
         self.hint
     }
 }
 
+/// Barrier work that runs exactly once after every instance of a [`TaskGroup`]
+/// finished successfully (merging thread-local state, finalizing shared structures,
+/// ...). It follows the same small-step protocol as [`Task`].
 pub struct Continuation<T: PipelineTypes> {
     name: String,
     func: Arc<ContinuationFn<T>>,
@@ -227,6 +308,7 @@ impl<T: PipelineTypes> Clone for Continuation<T> {
 }
 
 impl<T: PipelineTypes> Continuation<T> {
+    /// Creates a CPU-hinted continuation.
     pub fn new<F>(name: impl Into<String>, func: F) -> Self
     where
         F: Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + Send + Sync + 'static,
@@ -234,6 +316,7 @@ impl<T: PipelineTypes> Continuation<T> {
         Self::with_hint(name, func, TaskHint::default())
     }
 
+    /// Creates a continuation with an explicit scheduling hint.
     pub fn with_hint<F>(name: impl Into<String>, func: F, hint: TaskHint) -> Self
     where
         F: Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + Send + Sync + 'static,
@@ -245,19 +328,23 @@ impl<T: PipelineTypes> Continuation<T> {
         }
     }
 
+    /// Runs one step of the continuation.
     pub fn run(&self, ctx: &TaskContext<T>) -> BpResult<TaskStatus, T> {
         (self.func)(ctx)
     }
 
+    /// Human-readable name (informational only).
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// Scheduling hint.
     pub fn hint(&self) -> TaskHint {
         self.hint
     }
 }
 
+/// `num_tasks` parallel instances of one [`Task`], plus an optional [`Continuation`].
 #[derive(Clone)]
 pub struct TaskGroup<T: PipelineTypes> {
     name: String,
@@ -267,6 +354,7 @@ pub struct TaskGroup<T: PipelineTypes> {
 }
 
 impl<T: PipelineTypes> TaskGroup<T> {
+    /// Creates a group without a continuation.
     pub fn new(name: impl Into<String>, task: Task<T>, num_tasks: usize) -> Self {
         Self {
             name: name.into(),
@@ -276,6 +364,7 @@ impl<T: PipelineTypes> TaskGroup<T> {
         }
     }
 
+    /// Creates a group whose continuation runs after every task instance finished.
     pub fn with_continuation(
         name: impl Into<String>,
         task: Task<T>,
@@ -290,18 +379,22 @@ impl<T: PipelineTypes> TaskGroup<T> {
         }
     }
 
+    /// Human-readable name (informational only).
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// The task run by every instance.
     pub fn task(&self) -> &Task<T> {
         &self.task
     }
 
+    /// Number of task instances.
     pub fn num_tasks(&self) -> usize {
         self.num_tasks
     }
 
+    /// The continuation, if any.
     pub fn continuation(&self) -> Option<&Continuation<T>> {
         self.continuation.as_ref()
     }

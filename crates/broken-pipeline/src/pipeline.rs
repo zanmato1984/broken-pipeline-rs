@@ -1,8 +1,11 @@
+//! The logical pipeline graph: channels feeding one shared sink.
+
 use std::sync::Arc;
 
 use crate::operator::{SharedPipeOp, SharedSinkOp, SharedSourceOp};
 use crate::types::PipelineTypes;
 
+/// A source plus a linear chain of pipes.
 pub struct PipelineChannel<T: PipelineTypes> {
     input_id: Option<usize>,
     source: SharedSourceOp<T>,
@@ -20,6 +23,7 @@ impl<T: PipelineTypes> Clone for PipelineChannel<T> {
 }
 
 impl<T: PipelineTypes> PipelineChannel<T> {
+    /// Creates a channel; its input id defaults to its index in the stage.
     pub fn new(source: SharedSourceOp<T>, pipes: Vec<SharedPipeOp<T>>) -> Self {
         Self {
             input_id: None,
@@ -28,6 +32,9 @@ impl<T: PipelineTypes> PipelineChannel<T> {
         }
     }
 
+    /// Creates a channel with an explicit input id, reported to its operators via
+    /// [`crate::TaskContext::input_id`] (for example to tell the sides of a join apart).
+    /// Channels derived from implicit sources inherit it.
     pub fn with_input_id(
         input_id: usize,
         source: SharedSourceOp<T>,
@@ -40,19 +47,27 @@ impl<T: PipelineTypes> PipelineChannel<T> {
         }
     }
 
+    /// The channel source.
     pub fn source(&self) -> &SharedSourceOp<T> {
         &self.source
     }
 
+    /// The explicit input id, if any.
     pub fn input_id(&self) -> Option<usize> {
         self.input_id
     }
 
+    /// The pipes, in data-flow order.
     pub fn pipes(&self) -> &[SharedPipeOp<T>] {
         &self.pipes
     }
 }
 
+/// One or more channels feeding a single shared sink.
+///
+/// Several channels into one sink model union-all-like fan-in. Operators are shared
+/// (`Arc`), so the same operator instance may appear in several channels; a pipe
+/// shared by channels splits all of them into the same later stage.
 pub struct Pipeline<T: PipelineTypes> {
     name: String,
     channels: Vec<PipelineChannel<T>>,
@@ -70,6 +85,7 @@ impl<T: PipelineTypes> Clone for Pipeline<T> {
 }
 
 impl<T: PipelineTypes> Pipeline<T> {
+    /// Creates a pipeline.
     pub fn new(
         name: impl Into<String>,
         channels: Vec<PipelineChannel<T>>,
@@ -82,14 +98,17 @@ impl<T: PipelineTypes> Pipeline<T> {
         }
     }
 
+    /// Pipeline name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// The channels.
     pub fn channels(&self) -> &[PipelineChannel<T>] {
         &self.channels
     }
 
+    /// The shared sink.
     pub fn sink(&self) -> &SharedSinkOp<T> {
         &self.sink
     }

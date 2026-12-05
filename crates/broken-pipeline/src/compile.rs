@@ -1,3 +1,5 @@
+//! Pipeline compilation: splitting a pipeline into stages at implicit sources.
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -6,6 +8,13 @@ use crate::pipeline::{Pipeline, PipelineChannel};
 use crate::pipeline_exec::{PipelineExec, Pipelinexe, SinkExec};
 use crate::types::PipelineTypes;
 
+/// Compiles `pipeline` into ordered stages ([`Pipelinexe`]s) for `dop` task
+/// instances each.
+///
+/// A pipe whose [`crate::PipeOperator::implicit_source`] returns a source splits its
+/// channel: the operators after it form a channel in a later stage, rooted at the
+/// implicit source. Stage 0 holds every original channel. Implicit sources are owned
+/// by the stage that runs them.
 pub fn compile<T: PipelineTypes>(pipeline: &Pipeline<T>, dop: usize) -> PipelineExec<T> {
     let mut topology = HashMap::<usize, TopologyEntry<T>>::new();
     let mut sources_keep_order = Vec::<usize>::new();

@@ -23,3 +23,7 @@ broken-pipeline = { path = "../broken-pipeline", default-features = false }
 [[test]]
 name = "scheduler_tests"
 required-features = ["arrow"]
+
+[[bench]]
+name = "step_overhead"
+harness = false

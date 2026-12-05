@@ -22,6 +22,10 @@ use crate::types::PipelineTypes;
 /// stage is one past the latest stage feeding any of its channels. Implicit sources
 /// are owned by the stage that runs them.
 ///
+/// The pipes after such a pipe therefore run in several stages. Each is drained once,
+/// in the last stage it appears in, when all of its input has arrived
+/// ([`Pipelinexe::drains`]).
+///
 /// Every channel reports an input id to its operators
 /// ([`crate::TaskContext::input_id`]): its explicit one
 /// ([`PipelineChannel::with_input_id`]), else its index in the pipeline. A channel
@@ -35,9 +39,10 @@ use crate::types::PipelineTypes;
 /// # Errors
 ///
 /// Returns a [`CompileError`] if `dop` is 0, if the same source operator (the same
-/// `Arc`) feeds more than one channel (every channel needs its own source), if a pipe
-/// appears twice in one channel, or if channels that share a pipe list different pipes
-/// after it.
+/// `Arc`) feeds more than one channel (every channel needs its own source; this
+/// includes implicit sources, which must differ from each other and from the
+/// channels' sources), if a pipe appears twice in one channel, or if channels that
+/// share a pipe list different pipes after it.
 pub fn compile<T: PipelineTypes>(
     pipeline: &Pipeline<T>,
     dop: usize,
@@ -113,20 +118,29 @@ pub fn compile<T: PipelineTypes>(
             let target = match implicit_channel_of_pipe.get(&arc_id(pipe)) {
                 Some(target) => *target,
                 None => {
-                    let target = pipe.implicit_source().map(|implicit_source| {
-                        let tail = pipes[position + 1..].to_vec();
-                        let channel = PipelineChannel::with_input_id(
-                            input_id,
-                            Arc::clone(&implicit_source),
-                            tail,
-                        );
-                        channels.push(CompiledChannel {
-                            channel,
-                            implicit_source: Some(implicit_source),
-                            feeders: Vec::new(),
-                        });
-                        channels.len() - 1
-                    });
+                    let target = match pipe.implicit_source() {
+                        Some(implicit_source) => {
+                            if !sources.insert(arc_id(&implicit_source)) {
+                                return Err(CompileError::SharedSource {
+                                    pipeline: pipeline.name().to_string(),
+                                    source: implicit_source.name().to_string(),
+                                });
+                            }
+                            let tail = pipes[position + 1..].to_vec();
+                            let channel = PipelineChannel::with_input_id(
+                                input_id,
+                                Arc::clone(&implicit_source),
+                                tail,
+                            );
+                            channels.push(CompiledChannel {
+                                channel,
+                                implicit_source: Some(implicit_source),
+                                feeders: Vec::new(),
+                            });
+                            Some(channels.len() - 1)
+                        }
+                        None => None,
+                    };
                     implicit_channel_of_pipe.insert(arc_id(pipe), target);
                     target
                 }
@@ -165,21 +179,45 @@ pub fn compile<T: PipelineTypes>(
         );
     }
 
-    let mut pipelinexe_infos =
-        BTreeMap::<usize, (Vec<SharedSourceOp<T>>, Vec<PipelineChannel<T>>)>::new();
+    // A pipe that runs in several stages is drained in the last of them: draining it
+    // earlier would end its stream while more input is still to come.
+    let mut last_stage = HashMap::<usize, usize>::new();
+    for (compiled, &stage_id) in channels.iter().zip(&stages) {
+        for pipe in compiled.channel.pipes() {
+            let last = last_stage.entry(arc_id(pipe)).or_insert(stage_id);
+            *last = (*last).max(stage_id);
+        }
+    }
+
+    let mut pipelinexe_infos = BTreeMap::<usize, StageInfo<T>>::new();
     for (compiled, stage_id) in channels.into_iter().zip(stages) {
-        let stage = pipelinexe_infos.entry(stage_id).or_default();
-        stage.0.extend(compiled.implicit_source);
-        stage.1.push(compiled.channel);
+        let stage = pipelinexe_infos
+            .entry(stage_id)
+            .or_insert_with(|| StageInfo {
+                implicit_sources: Vec::new(),
+                channels: Vec::new(),
+                drains: Vec::new(),
+            });
+        stage.implicit_sources.extend(compiled.implicit_source);
+        stage.drains.push(
+            compiled
+                .channel
+                .pipes()
+                .iter()
+                .map(|pipe| last_stage[&arc_id(pipe)] == stage_id)
+                .collect(),
+        );
+        stage.channels.push(compiled.channel);
     }
 
     let pipelinexes = pipelinexe_infos
         .into_iter()
-        .map(|(stage_id, (implicit_sources, channels))| {
+        .map(|(stage_id, stage)| {
             Pipelinexe::new(
                 format!("pipelinexe{}({})", stage_id, pipeline.name()),
-                channels,
-                implicit_sources,
+                stage.channels,
+                stage.implicit_sources,
+                stage.drains,
                 Arc::clone(pipeline.sink()),
                 dop,
             )
@@ -271,6 +309,13 @@ impl fmt::Display for CompileError {
 }
 
 impl std::error::Error for CompileError {}
+
+struct StageInfo<T: PipelineTypes> {
+    implicit_sources: Vec<SharedSourceOp<T>>,
+    channels: Vec<PipelineChannel<T>>,
+    /// Per channel and pipe position: whether this stage drains the pipe.
+    drains: Vec<Vec<bool>>,
+}
 
 struct CompiledChannel<T: PipelineTypes> {
     channel: PipelineChannel<T>,

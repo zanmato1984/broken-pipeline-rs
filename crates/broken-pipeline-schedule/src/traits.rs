@@ -20,6 +20,7 @@ pub use broken_pipeline::{
 ///
 /// They reach callers through [`ScheduleTypes::from_schedule_error`].
 #[derive(Debug, Clone, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ScheduleError {
     /// An awaiter was created without resumers.
     EmptyResumers {

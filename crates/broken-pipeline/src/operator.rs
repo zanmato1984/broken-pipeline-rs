@@ -182,8 +182,9 @@ pub trait PipeOperator<T: PipelineTypes>: Send + Sync {
 
     /// Flushes tail output that can only be produced at end of stream. Only called
     /// when [`Self::has_drain`] is `true`, once per lane, after every upstream input
-    /// of the pipe on that lane is exhausted (for a pipe shared by several channels,
-    /// after all of them).
+    /// of the pipe on that lane is exhausted: for a pipe shared by several channels,
+    /// after all of them; for a pipe that also runs in a later stage (after a pipe with
+    /// an implicit source), in the last such stage.
     fn drain(
         &self,
         _ctx: &TaskContext<T>,
@@ -215,6 +216,13 @@ pub trait SinkOperator<T: PipelineTypes>: Send + Sync {
     /// Consumes `input` (`Some` for a new batch, `None` on re-entry after a blocked
     /// wait): `PipeSinkNeedsMore` on success or `Blocked(resumer)` for backpressure.
     /// Must not return batches.
+    ///
+    /// `Blocked` does not hand the batch back: the sink has taken it, and the runtime
+    /// re-enters the sink with `None` for that channel once the resumer is resumed.
+    /// Every channel of a stage feeds the one sink, interleaved on each lane: while the
+    /// sink has one channel blocked, another channel may bring it a batch on the same
+    /// lane. A sink applying backpressure per lane blocks that channel too (returning
+    /// the same resumer is fine; a blocked task waits on each resumer once).
     fn sink(
         &self,
         ctx: &TaskContext<T>,

@@ -15,7 +15,7 @@ use crate::traits::ScheduleTypes;
 /// 2. [`Scheduler::schedule_task_group`] starts the group and returns a
 ///    [`TaskGroupHandle`] right away.
 /// 3. [`Scheduler::wait_task_group`] (or [`TaskGroupHandle::wait`]) returns the group
-///    result: the first task error in task-id order, else `Cancelled` if a task was
+///    result: the error of the first task to fail, else `Cancelled` if a task was
 ///    cancelled, else the continuation's result (`Finished` without one).
 ///
 /// [`Scheduler::schedule_and_wait`] does all three.

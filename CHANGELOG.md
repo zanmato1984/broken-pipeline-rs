@@ -21,6 +21,11 @@ version; neither is published yet.
 - A pipe shared by several channels could be fed while it still had output pending
   for another channel, and was drained once per channel, before the other channels
   were done. The runtime now keeps the pipe's per-lane contract (see `PipeExec`).
+- A pipe after a pipe with an implicit source runs in several stages, and was
+  drained in each of them, then fed again after its drain. It is now drained once,
+  in the last stage it runs in (`Pipelinexe::drains`).
+- `compile` accepted an implicit source that was also another channel's source, or
+  that two pipes returned.
 - `compile` silently dropped all but the first of several channels sharing a source.
 - Channels in stages built from implicit sources reported the wrong input id.
 - A blocked task waited on the same resumer more than once when several channels
@@ -39,14 +44,21 @@ version; neither is published yet.
   `PipelineTypes::protocol_error` if the binding defines it (the Arrow binding does),
   and panics otherwise. An operator panic cancels the plan.
 - Status logging in the schedulers is opt-in (`with_status_log`).
+- `AsyncDualPoolScheduler` runs up to 16 consecutive `Continue` steps of a task in
+  place before re-submitting it (a step on the IO pool after a `Yield` never does),
+  which cut its per-step overhead about fivefold in the benchmark.
+- `ScheduleError` is `#[non_exhaustive]`.
 
 ### Added
 
 - `Scheduler` trait implemented by all four schedulers, and
   `TaskGroupHandle::cancel`.
+- `run_pipeline` runs a whole compiled pipeline: every stage, and the frontends and
+  backends of its sources and sink, in order.
 - `TaskHint::cpu()` and `TaskHint::io()`; `Display` for `TaskStatus`.
-- API documentation for every public item, a runnable crate-level example, and the
-  `union_all` example of the schedule crate.
+- API documentation for every public item, a runnable crate-level example, the
+  `union_all` example of the schedule crate, and a std-only scheduler benchmark
+  (`cargo bench`).
 - Tests ported from the C++ protocol matrix, scheduler behavior and stress tests,
   and a CI matrix over Linux and macOS, both feature sets, clippy, rustdoc and the
   MSRV.

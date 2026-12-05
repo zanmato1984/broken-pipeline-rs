@@ -18,8 +18,9 @@ use crate::traits::{ScheduleError, ScheduleTypes};
 /// - After `TaskStatus::Yield`, exactly the next step runs on the IO pool (the
 ///   operator's long synchronous step, such as spilling); the step after that returns
 ///   to the hinted pool. This is the yield / yield-back handshake of the protocol.
-/// - `Continue` re-submits the task behind other ready work, so many task groups can
-///   share the pools fairly.
+/// - After `Continue`, up to 16 further steps run in place on the same worker; then the
+///   task is re-submitted behind other ready work, so many task groups share the pools
+///   fairly. (A step on the IO pool because of a `Yield` never continues in place.)
 /// - `Blocked` parks the task on a [`FutureAwaiter`]; the resumer's callback
 ///   re-submits it. Nothing polls and no thread blocks.
 ///
@@ -50,6 +51,11 @@ impl<T: ScheduleTypes> std::fmt::Debug for AsyncDualPoolScheduler<T> {
     }
 }
 
+/// How many consecutive `Continue` steps run in place before a task is re-submitted.
+/// Each re-submission costs a trip through a shared queue; a small budget keeps that
+/// cost off most steps and still bounds how long a task holds a worker.
+const INLINE_CONTINUE_BUDGET: usize = 16;
+
 struct DualPools {
     cpu: WorkerPool,
     io: WorkerPool,
@@ -64,7 +70,7 @@ impl Executor for DualPools {
     }
 
     fn inline_continue_budget(&self) -> usize {
-        0
+        INLINE_CONTINUE_BUDGET
     }
 }
 

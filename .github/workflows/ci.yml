@@ -50,6 +50,11 @@ jobs:
       - name: Run the scheduler example
         run: cargo run -p broken-pipeline-schedule --example union_all --no-default-features
 
+      - name: Run the scheduler benchmark
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo bench -p broken-pipeline-schedule --no-default-features
+
+
 
       - name: Build docs
         if: matrix.os == 'ubuntu-latest'

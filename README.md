@@ -45,39 +45,30 @@ It keeps the same layering as the C++ tree:
     cancels its group: sibling task instances, including those blocked on an awaiter,
     are woken and report `Cancelled`. `TaskGroupHandle::cancel` does the same on
     request, and task panics are reported as errors instead of hanging the group.
+  - `run_pipeline` runs a whole compiled pipeline on any of them
 
 ## Quick start
 
 ```rust
-use broken_pipeline::{compile, TaskGroup};
-use broken_pipeline_schedule::{AsyncDualPoolScheduler, Scheduler};
+use broken_pipeline::compile;
+use broken_pipeline_schedule::{run_pipeline, AsyncDualPoolScheduler, Scheduler};
 
 // `pipeline` is a broken_pipeline::Pipeline<T> built from your operators, where
 // `T: broken_pipeline_schedule::ScheduleTypes`.
 let exec = compile(&pipeline, /* dop */ 8)?; // rejects invalid pipelines with a CompileError
 let scheduler = AsyncDualPoolScheduler::<T>::new(/* cpu */ 8, /* io */ 2);
 let ctx = scheduler.make_task_context(query_context);
-let start = |group: TaskGroup<T>| scheduler.schedule_task_group(group, ctx.clone());
-
-// IO-readiness backends are started ahead of the stages they serve.
-let backends: Vec<_> = exec.sink().backend.iter().cloned().map(&start).collect();
-for stage in exec.pipelinexes() {
-    for source in stage.source_execs() {
-        for group in source.frontend {
-            start(group).wait()?; // work the source needs before it is called
-        }
-        // `source.backend`, if any, is started like the sink backend.
-    }
-    // The stage itself: `dop` task instances driving every channel into the sink.
-    assert!(start(stage.pipe_exec().task_group()).wait()?.is_finished());
-}
-for group in exec.sink().frontend.iter().cloned() {
-    start(group).wait()?; // for example, build a hash table from what the sink ingested
-}
-for backend in backends {
-    backend.wait()?;
-}
+let status = run_pipeline(&scheduler, &exec, &ctx)?;
+assert!(status.is_finished());
 ```
+
+`run_pipeline` starts the sink's backend, then runs each stage in order (its sources'
+backends start, their frontends run, then the stage's `dop` task instances drive every
+channel into the sink), then the sink's frontends (for example building a hash table
+from what the sink ingested), and finally waits for the backends. It stops at the
+first group that fails. A host that wants another policy can schedule the same task
+groups itself (`PipelineExec::sink`, `Pipelinexe::source_execs`,
+`Pipelinexe::pipe_exec`).
 
 A complete, runnable example (operators included) is in the `broken-pipeline` crate
 documentation (`cargo doc --open -p broken-pipeline`). The schedule crate's
@@ -109,7 +100,26 @@ The GitHub Actions workflow runs formatting, clippy (with and without default
 features), the tests on Linux and macOS (with and without default features), a build
 with the minimum supported Rust version, and `cargo doc` with warnings denied.
 
+## Performance
+
+`cargo bench -p broken-pipeline-schedule --no-default-features` measures the cost of a
+scheduler round trip (`steps`: 8 task instances x 100k steps returning `Continue`)
+and of a one-row batch through `PipeExec` and the scheduler (`pipeline`: an 8-lane
+source -> pipe -> sink plan, 100k batches per lane, run with `run_pipeline`). It reports
+wall-clock time over all lanes, so parallel schedulers gain from running lanes at once.
+On an Apple M4 Max (14 cores):
+
+| Scheduler | ns/step | ns/batch |
+|---|---|---|
+| `AsyncDualPoolScheduler` (8 CPU, 2 IO threads) | 40 | 99 |
+| `ParallelCoroScheduler` | 15 | 98 |
+| `NaiveParallelScheduler` | 1 | 88 |
+| `SequentialCoroScheduler` | 28 | 75 |
+
+Numbers vary between runs and machines; treat them as orders of magnitude.
+
 ## Notes
+
 
 - The schedule layer is kept separate from the core crate, mirroring the C++ repository.
 - The Rust schedulers reproduce the C++ scheduling semantics (pool routing, yield

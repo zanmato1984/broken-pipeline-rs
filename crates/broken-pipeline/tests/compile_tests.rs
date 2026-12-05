@@ -376,6 +376,64 @@ fn compile_orders_stages_after_every_feeder_of_a_shared_pipe() {
     for (stage_id, stage) in exec.pipelinexes().iter().enumerate() {
         assert_eq!(stage.num_implicit_sources(), usize::from(stage_id > 0));
     }
+    // Each pipe is drained in the last stage it runs in: PX in stage 2, PY in stage 3.
+    let stage = |id: usize| &exec.pipelinexes()[id];
+    assert!(!stage(0).drains(0, 0) && !stage(0).drains(0, 1)); // A: PX, PY
+    assert!(!stage(1).drains(0, 1) && !stage(1).drains(0, 2)); // SQ: R, PX, PY
+    assert!(stage(1).drains(0, 0)); // R runs in stages 0 and 1 only
+    assert!(stage(2).drains(0, 0) && !stage(2).drains(0, 1)); // SR: PX, PY
+    assert!(stage(3).drains(0, 0)); // SX: PY
+}
+
+// An implicit source is a source like any other: it must not also feed another channel.
+#[test]
+fn compile_rejects_an_implicit_source_that_feeds_another_channel() {
+    let traces = trace_log();
+    let reused = source("Reused", &traces);
+    let sink = || shared_sink(ScriptedSink::new("Sink", vec![vec![]], Arc::clone(&traces)));
+
+    // The implicit source of a pipe is also a channel's own source.
+    let pipeline = Pipeline::<TestTypes>::new(
+        "ImplicitIsExplicit",
+        vec![
+            PipelineChannel::new(Arc::clone(&reused), vec![]),
+            PipelineChannel::new(
+                source("B", &traces),
+                vec![pipe("Join", Some(&reused), &traces)],
+            ),
+        ],
+        sink(),
+    );
+    assert_eq!(
+        compile(&pipeline, 1).err(),
+        Some(CompileError::SharedSource {
+            pipeline: "ImplicitIsExplicit".to_string(),
+            source: "Reused".to_string(),
+        })
+    );
+
+    // Two pipes hand out the same implicit source.
+    let pipeline = Pipeline::<TestTypes>::new(
+        "SameImplicit",
+        vec![
+            PipelineChannel::new(
+                source("A", &traces),
+                vec![pipe("JoinA", Some(&reused), &traces)],
+            ),
+            PipelineChannel::new(
+                source("B", &traces),
+                vec![pipe("JoinB", Some(&reused), &traces)],
+            ),
+        ],
+        sink(),
+    );
+    assert_eq!(
+        compile(&pipeline, 1).err(),
+        Some(CompileError::SharedSource {
+            pipeline: "SameImplicit".to_string(),
+            source: "Reused".to_string(),
+        })
+    );
 }
 
 #[test]

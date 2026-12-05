@@ -25,6 +25,10 @@
 //! - The pipe is drained once per lane, after every input of the pipe (a channel's
 //!   source, or the pipe before it) has delivered all of its batches. Channels that get
 //!   there earlier finish at the pipe; the last one drains it and carries on.
+//!
+//! A pipe can also run in several stages: the pipes after one whose implicit source
+//! roots a later stage run in both. Such a pipe is drained only in the last of those
+//! stages ([`Pipelinexe::drains`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,6 +79,8 @@ pub struct Pipelinexe<T: PipelineTypes> {
     name: String,
     channels: Vec<PipelineChannel<T>>,
     implicit_sources: Vec<SharedSourceOp<T>>,
+    /// Per channel and pipe position: whether this stage drains the pipe.
+    drains: Vec<Vec<bool>>,
     sink: SharedSinkOp<T>,
     dop: usize,
 }
@@ -85,6 +91,7 @@ impl<T: PipelineTypes> Clone for Pipelinexe<T> {
             name: self.name.clone(),
             channels: self.channels.clone(),
             implicit_sources: self.implicit_sources.to_vec(),
+            drains: self.drains.clone(),
             sink: Arc::clone(&self.sink),
             dop: self.dop,
         }
@@ -96,6 +103,7 @@ impl<T: PipelineTypes> Pipelinexe<T> {
         name: String,
         channels: Vec<PipelineChannel<T>>,
         implicit_sources: Vec<SharedSourceOp<T>>,
+        drains: Vec<Vec<bool>>,
         sink: SharedSinkOp<T>,
         dop: usize,
     ) -> Self {
@@ -103,6 +111,7 @@ impl<T: PipelineTypes> Pipelinexe<T> {
             name,
             channels,
             implicit_sources,
+            drains,
             sink,
             dop,
         }
@@ -121,6 +130,17 @@ impl<T: PipelineTypes> Pipelinexe<T> {
     /// Channels executed by this stage.
     pub fn channels(&self) -> &[PipelineChannel<T>] {
         &self.channels
+    }
+
+    /// Whether this stage drains the pipe at `position` of channel `channel` (if the
+    /// pipe has a drain). A pipe that also runs in a later stage is drained there
+    /// instead, once all of its input has arrived.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `channel` or `position` is out of range.
+    pub fn drains(&self, channel: usize, position: usize) -> bool {
+        self.drains[channel][position]
     }
 
     /// Number of implicit sources owned (kept alive) by this stage.
@@ -146,6 +166,7 @@ impl<T: PipelineTypes> Pipelinexe<T> {
         PipeExec::new(
             self.name.clone(),
             self.channels.clone(),
+            &self.drains,
             Arc::clone(&self.sink),
             self.dop,
         )
@@ -244,13 +265,14 @@ impl<T: PipelineTypes> PipeExec<T> {
     pub(crate) fn new(
         name: String,
         channels: Vec<PipelineChannel<T>>,
+        drains: &[Vec<bool>],
         sink: SharedSinkOp<T>,
         dop: usize,
     ) -> Self {
         Self {
             name,
             dop,
-            exec: Arc::new(ExecState::new(channels, sink, dop)),
+            exec: Arc::new(ExecState::new(channels, drains, sink, dop)),
         }
     }
 
@@ -298,14 +320,26 @@ struct ExecState<T: PipelineTypes> {
 }
 
 impl<T: PipelineTypes> ExecState<T> {
-    fn new(channels: Vec<PipelineChannel<T>>, sink: SharedSinkOp<T>, dop: usize) -> Self {
+    fn new(
+        channels: Vec<PipelineChannel<T>>,
+        drains: &[Vec<bool>],
+        sink: SharedSinkOp<T>,
+        dop: usize,
+    ) -> Self {
         let layout = PipeLayout::new(&channels);
         let channels = channels
             .into_iter()
             .enumerate()
             .map(|(channel_index, channel)| {
                 let input_id = channel.input_id().unwrap_or(channel_index);
-                ChannelRuntime::new(channel_index, channel, input_id, Arc::clone(&sink), &layout)
+                ChannelRuntime::new(
+                    channel_index,
+                    channel,
+                    input_id,
+                    &drains[channel_index],
+                    Arc::clone(&sink),
+                    &layout,
+                )
             })
             .collect::<Vec<_>>();
         let num_pipes = layout.num_inputs.len();
@@ -578,7 +612,7 @@ struct ChannelRuntime<T: PipelineTypes> {
     shared: Vec<bool>,
     /// Per pipe position: how many inputs must arrive before the pipe is drained.
     num_inputs: Vec<usize>,
-    /// Per pipe position: whether the pipe has a drain.
+    /// Per pipe position: whether the pipe has a drain this stage calls.
     has_drain: Vec<bool>,
 }
 
@@ -587,6 +621,7 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
         index: usize,
         channel: PipelineChannel<T>,
         input_id: usize,
+        drains: &[bool],
         sink: SharedSinkOp<T>,
         layout: &PipeLayout,
     ) -> Self {
@@ -605,7 +640,8 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
             has_drain: channel
                 .pipes()
                 .iter()
-                .map(|pipe| pipe.has_drain())
+                .zip(drains)
+                .map(|(pipe, &drains)| drains && pipe.has_drain())
                 .collect(),
             pipe_ids,
         }

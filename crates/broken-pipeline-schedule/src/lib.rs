@@ -17,6 +17,9 @@
 //!    `Cancelled` if a task was cancelled, else the continuation's result (`Finished`
 //!    without one).
 //!
+//! [`run_pipeline`] runs a whole compiled pipeline: every stage, and the frontends and
+//! backends of its sources and sink, in order.
+//!
 //! When a task fails, the group is cancelled: the scheduler stops invoking its sibling
 //! task instances and reports them as `Cancelled`, waking those that are blocked on
 //! an awaiter. [`TaskGroupHandle::cancel`] cancels a group on request, and so does
@@ -31,6 +34,7 @@
 
 pub mod async_dual_pool_scheduler;
 pub mod detail;
+mod driver;
 mod group;
 pub mod naive_parallel_scheduler;
 pub mod parallel_coro_scheduler;
@@ -40,6 +44,7 @@ pub mod sequential_coro_scheduler;
 pub mod traits;
 
 pub use async_dual_pool_scheduler::AsyncDualPoolScheduler;
+pub use driver::run_pipeline;
 pub use group::TaskGroupHandle;
 pub use naive_parallel_scheduler::NaiveParallelScheduler;
 pub use parallel_coro_scheduler::ParallelCoroScheduler;

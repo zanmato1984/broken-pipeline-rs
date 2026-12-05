@@ -511,14 +511,22 @@ impl<T: ScheduleTypes> AsyncGroup<T> {
 
     /// Submits the next step of `unit`; `lane` overrides the unit's hint.
     fn schedule(self: &Arc<Self>, unit: Unit, lane: Option<Lane>) {
+        let on_own_lane = lane.is_none();
         let lane = lane.unwrap_or_else(|| Lane::for_hint(self.core.hint(unit)));
         let driver = Arc::clone(self);
         self.executor
-            .submit(lane, Box::new(move || driver.drive(unit)));
+            .submit(lane, Box::new(move || driver.drive(unit, on_own_lane)));
     }
 
-    fn drive(self: Arc<Self>, unit: Unit) {
-        let mut budget = self.executor.inline_continue_budget();
+    /// Runs steps of `unit`. Consecutive `Continue` steps run in place, up to the
+    /// executor's budget, but only on the unit's own lane: the step after the one a
+    /// `Yield` moved to the IO lane goes back to its own lane.
+    fn drive(self: Arc<Self>, unit: Unit, on_own_lane: bool) {
+        let mut budget = if on_own_lane {
+            self.executor.inline_continue_budget()
+        } else {
+            0
+        };
         loop {
             match self.core.run_unit(unit) {
                 Ok(TaskStatus::Continue) => {

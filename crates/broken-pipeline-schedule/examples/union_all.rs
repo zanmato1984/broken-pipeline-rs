@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex};
 
 use broken_pipeline::{
     compile, BpResult, OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes,
-    SinkOperator, SourceOperator, TaskContext, TaskGroup, ThreadId,
+    SinkOperator, SourceOperator, TaskContext, ThreadId,
 };
-use broken_pipeline_schedule::{AsyncDualPoolScheduler, ScheduleError, ScheduleTypes, Scheduler};
+use broken_pipeline_schedule::{
+    run_pipeline, AsyncDualPoolScheduler, ScheduleError, ScheduleTypes, Scheduler,
+};
 
 /// Batches are plain vectors of rows; errors are strings.
 struct Types;
@@ -143,26 +145,10 @@ fn main() -> Result<(), String> {
 
     let scheduler = AsyncDualPoolScheduler::<Types>::new(DOP, 2);
     let ctx = scheduler.make_task_context(());
-    let start = |group: TaskGroup<Types>| scheduler.schedule_task_group(group, ctx.clone());
-
-    // The general driving order. These operators have no frontend or backend task
-    // groups, but a hash join or a spilling aggregation would.
-    let backends: Vec<_> = exec.sink().backend.iter().cloned().map(&start).collect();
-    for stage in exec.pipelinexes() {
-        for source in stage.source_execs() {
-            for group in source.frontend {
-                start(group).wait()?;
-            }
-        }
-        let status = start(stage.pipe_exec().task_group()).wait()?;
-        assert!(status.is_finished(), "{}: {status:?}", stage.name());
-    }
-    for group in exec.sink().frontend.iter().cloned() {
-        start(group).wait()?;
-    }
-    for backend in backends {
-        backend.wait()?;
-    }
+    // Runs every stage, and any frontend/backend task groups of the sources and the sink
+    // (these operators have none; a hash join or a spilling aggregation would).
+    let status = run_pipeline(&scheduler, &exec, &ctx)?;
+    assert!(status.is_finished(), "{status}");
 
     let rows = sink.rows.load(Ordering::Relaxed);
     let sum = sink.sum.load(Ordering::Relaxed);

@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 
 use broken_pipeline::{
     compile, BpResult, Continuation, OpOutput, PipeOperator, Pipeline, PipelineChannel,
-    PipelineTypes, SharedResumer, SinkOperator, SourceOperator, Task, TaskContext, TaskGroup,
-    TaskHint, TaskStatus, ThreadId,
+    PipelineTypes, SharedResumer, SharedSourceOp, SinkOperator, SourceOperator, Task, TaskContext,
+    TaskGroup, TaskHint, TaskStatus, ThreadId,
 };
 use broken_pipeline_schedule::{
-    AsyncDualPoolScheduler, NaiveParallelScheduler, ParallelCoroScheduler, ScheduleError,
-    ScheduleTypes, Scheduler, SequentialCoroScheduler, TaskGroupHandle,
+    run_pipeline, AsyncDualPoolScheduler, NaiveParallelScheduler, ParallelCoroScheduler,
+    ScheduleError, ScheduleTypes, Scheduler, SequentialCoroScheduler, TaskGroupHandle,
 };
 
 struct Types;
@@ -39,6 +39,7 @@ trait Harness: Send + Sync + 'static {
     fn schedule(&self, group: TaskGroup<Types>, ctx: TaskContext<Types>) -> TaskGroupHandle<Types>;
     /// Whether different task instances of a group can run at the same time.
     fn parallel(&self) -> bool;
+    fn as_scheduler(&self) -> &dyn Scheduler<Types>;
 
     fn run(&self, group: TaskGroup<Types>) -> Result<TaskStatus> {
         let handle = self.schedule(group, self.ctx());
@@ -61,6 +62,9 @@ macro_rules! impl_scheduler {
             }
             fn parallel(&self) -> bool {
                 $parallel
+            }
+            fn as_scheduler(&self) -> &dyn Scheduler<Types> {
+                self
             }
         }
     };
@@ -1194,5 +1198,187 @@ fn the_first_error_to_occur_is_reported() {
         let error = with_timeout(name, move || scheduler.run(TaskGroup::new("G", task, 2)))
             .expect_err("error must surface");
         assert_eq!(error, "root cause", "{name}");
+    }
+}
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+/// A one-task group that appends `entry` to `log`.
+fn logging_group(entry: &str, log: &Log) -> TaskGroup<Types> {
+    let (entry, log) = (entry.to_string(), Arc::clone(log));
+    let task = Task::new(entry.clone(), move |_, _| {
+        log.lock().unwrap().push(entry.clone());
+        Ok(TaskStatus::Finished)
+    });
+    TaskGroup::new("Log", task, 1)
+}
+
+/// Emits `rows` once across all lanes, after logging `name` on its first call; or
+/// fails if `rows` is empty. Has a frontend and a backend that log themselves.
+struct LoggedSource {
+    name: &'static str,
+    rows: Mutex<Vec<i64>>,
+    started: AtomicBool,
+    log: Log,
+}
+
+impl SourceOperator<Types> for LoggedSource {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn source(&self, _: &TaskContext<Types>, _: ThreadId) -> Result<OpOutput<i64>> {
+        if !self.started.swap(true, Ordering::SeqCst) {
+            self.log.lock().unwrap().push(self.name.to_string());
+        }
+        let mut rows = self.rows.lock().unwrap();
+        if rows.first() == Some(&-1) {
+            return Err(format!("{} failed", self.name));
+        }
+        Ok(rows
+            .pop()
+            .map_or(OpOutput::Finished(None), OpOutput::SourcePipeHasMore))
+    }
+    fn frontend(&self) -> Vec<TaskGroup<Types>> {
+        vec![logging_group(&format!("{} frontend", self.name), &self.log)]
+    }
+    fn backend(&self) -> Option<TaskGroup<Types>> {
+        Some(logging_group(&format!("{} backend", self.name), &self.log))
+    }
+}
+
+/// Passes batches through; its implicit source roots a second stage.
+struct Join(SharedSourceOp<Types>);
+
+impl PipeOperator<Types> for Join {
+    fn name(&self) -> &str {
+        "Join"
+    }
+    fn pipe(
+        &self,
+        _: &TaskContext<Types>,
+        _: ThreadId,
+        input: Option<i64>,
+    ) -> Result<OpOutput<i64>> {
+        Ok(input.map_or(OpOutput::PipeSinkNeedsMore, OpOutput::PipeEven))
+    }
+    fn implicit_source(&self) -> Option<SharedSourceOp<Types>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+/// Sums rows; its frontend logs the sum it sees, its backend logs itself.
+struct LoggedSum {
+    sum: Arc<AtomicI64>,
+    log: Log,
+}
+
+impl SinkOperator<Types> for LoggedSum {
+    fn name(&self) -> &str {
+        "LoggedSum"
+    }
+    fn sink(
+        &self,
+        _: &TaskContext<Types>,
+        _: ThreadId,
+        input: Option<i64>,
+    ) -> Result<OpOutput<i64>> {
+        self.sum.fetch_add(input.unwrap_or(0), Ordering::SeqCst);
+        Ok(OpOutput::PipeSinkNeedsMore)
+    }
+    fn frontend(&self) -> Vec<TaskGroup<Types>> {
+        let (sum, log) = (Arc::clone(&self.sum), Arc::clone(&self.log));
+        let task = Task::new("SinkFrontend", move |_, _| {
+            let entry = format!("sink frontend sum={}", sum.load(Ordering::SeqCst));
+            log.lock().unwrap().push(entry);
+            Ok(TaskStatus::Finished)
+        });
+        vec![TaskGroup::new("SinkFrontend", task, 1)]
+    }
+    fn backend(&self) -> Option<TaskGroup<Types>> {
+        Some(logging_group("sink backend", &self.log))
+    }
+}
+
+/// Source -> Join -> sink, where Join's implicit source feeds a second stage.
+fn logged_pipeline(log: &Log, source_rows: Vec<i64>) -> Pipeline<Types> {
+    let logged_source = |name, rows| {
+        Arc::new(LoggedSource {
+            name,
+            rows: Mutex::new(rows),
+            started: AtomicBool::new(false),
+            log: Arc::clone(log),
+        })
+    };
+    let join = Arc::new(Join(logged_source("implicit", vec![100])));
+    Pipeline::<Types>::new(
+        "Logged",
+        vec![PipelineChannel::new(
+            logged_source("source", source_rows),
+            vec![join],
+        )],
+        Arc::new(LoggedSum {
+            sum: Arc::new(AtomicI64::new(0)),
+            log: Arc::clone(log),
+        }),
+    )
+}
+
+#[test]
+fn run_pipeline_runs_every_group_in_order() {
+    for (name, scheduler) in all_schedulers() {
+        let log = Log::default();
+        let exec = compile(&logged_pipeline(&log, (1..=10).collect()), 2).expect("valid pipeline");
+        assert_eq!(exec.pipelinexes().len(), 2, "{name}");
+        let status = with_timeout(name, move || {
+            run_pipeline(scheduler.as_scheduler(), &exec, &scheduler.ctx())
+        });
+        assert!(status.unwrap().is_finished(), "{name}");
+
+        let log = log.lock().unwrap().clone();
+        // Backends run alongside; everything else is strictly ordered.
+        let ordered: Vec<&str> = log
+            .iter()
+            .map(String::as_str)
+            .filter(|entry| !entry.ends_with("backend"))
+            .collect();
+        assert_eq!(
+            ordered,
+            [
+                "source frontend",
+                "source",
+                "implicit frontend",
+                "implicit",
+                "sink frontend sum=155",
+            ],
+            "{name}"
+        );
+        for backend in ["source backend", "implicit backend", "sink backend"] {
+            assert_eq!(
+                log.iter().filter(|entry| *entry == backend).count(),
+                1,
+                "{name}: {backend}"
+            );
+        }
+    }
+}
+
+#[test]
+fn run_pipeline_stops_at_the_first_failure() {
+    for (name, scheduler) in all_schedulers() {
+        let log = Log::default();
+        let exec = compile(&logged_pipeline(&log, vec![-1]), 2).expect("valid pipeline");
+        let status = with_timeout(name, move || {
+            run_pipeline(scheduler.as_scheduler(), &exec, &scheduler.ctx())
+        });
+        assert_eq!(status.err().as_deref(), Some("source failed"), "{name}");
+        let log = log.lock().unwrap();
+        assert!(
+            !log.iter().any(|entry| entry.starts_with("implicit")),
+            "{name}: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|entry| entry.starts_with("sink frontend")),
+            "{name}: {log:?}"
+        );
     }
 }

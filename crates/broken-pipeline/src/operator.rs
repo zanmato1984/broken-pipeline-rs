@@ -156,6 +156,11 @@ pub trait SourceOperator<T: PipelineTypes>: Send + Sync {
     }
 
     /// Optional task group the host typically schedules ahead as IO-readiness work.
+    ///
+    /// It must end on its own once its work is done: a host waits for it before
+    /// reporting the pipeline finished (`run_pipeline` in `broken-pipeline-schedule`
+    /// does), so a backend written as a service that runs until cancelled keeps a
+    /// successful run from ever returning. A failing or cancelled run cancels it.
     fn backend(&self) -> Option<TaskGroup<T>> {
         None
     }
@@ -237,6 +242,11 @@ pub trait SinkOperator<T: PipelineTypes>: Send + Sync {
     }
 
     /// Optional task group the host typically schedules ahead as IO-readiness work.
+    ///
+    /// It must end on its own once its work is done: a host waits for it before
+    /// reporting the pipeline finished (`run_pipeline` in `broken-pipeline-schedule`
+    /// does), so a backend written as a service that runs until cancelled keeps a
+    /// successful run from ever returning. A failing or cancelled run cancels it.
     fn backend(&self) -> Option<TaskGroup<T>> {
         None
     }

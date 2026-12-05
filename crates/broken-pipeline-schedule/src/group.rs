@@ -30,6 +30,8 @@ pub struct TaskGroupHandle<T: ScheduleTypes> {
     completion: Arc<Completion<T>>,
     logs: Arc<StatusLogs>,
     core: Weak<GroupCore<T>>,
+    /// The pools that run the group, if a pool-based scheduler does.
+    executor: Option<Weak<dyn Executor>>,
     detached: bool,
 }
 
@@ -67,10 +69,29 @@ impl<T: ScheduleTypes> TaskGroupHandle<T> {
     /// The result is the first error to occur if any task failed (the error that
     /// cancelled the group), otherwise `Cancelled` if any task was cancelled, otherwise
     /// the continuation's final status (or `Finished` when there is no continuation).
+    ///
+    /// Waiting from a worker thread of the pools that run the group (a task of an
+    /// [`crate::AsyncDualPoolScheduler`] waiting for another group of the same
+    /// scheduler, directly or through [`crate::run_pipeline`]) would hold a worker the
+    /// group may need, and deadlocks once every worker waits. Such a wait does not
+    /// block: it cancels the group and returns [`ScheduleError::WaitFromPoolWorker`].
+    /// A task that needs another group's result should block on a resumer the other
+    /// group resumes instead.
     pub fn wait(mut self) -> BpResult<TaskStatus, T> {
+        if self.waits_from_own_worker() {
+            // Dropping `self` cancels the group.
+            return Err(T::from_schedule_error(ScheduleError::WaitFromPoolWorker));
+        }
         let result = self.completion.wait();
         self.detached = true; // completed: nothing left to cancel
         result
+    }
+
+    fn waits_from_own_worker(&self) -> bool {
+        self.executor
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|executor| executor.is_current_worker())
     }
 
     /// Lets the group run to completion in the background, discarding its result.
@@ -285,6 +306,7 @@ impl<T: ScheduleTypes> GroupCore<T> {
             completion: Arc::clone(&self.completion),
             logs: Arc::clone(&self.logs),
             core: Arc::downgrade(self),
+            executor: None,
             detached: false,
         }
     }
@@ -523,6 +545,9 @@ pub(crate) trait Executor: Send + Sync + 'static {
     /// How many consecutive `Continue` steps a unit may run in place before it is
     /// re-queued behind other ready units.
     fn inline_continue_budget(&self) -> usize;
+
+    /// Whether the calling thread is one of the executor's workers.
+    fn is_current_worker(&self) -> bool;
 }
 
 /// Registers a callback on a scheduler-specific awaiter type.
@@ -553,7 +578,8 @@ impl<T: ScheduleTypes> AsyncGroup<T> {
         executor: Arc<dyn Executor>,
         on_ready: OnReadyFn<T>,
     ) -> TaskGroupHandle<T> {
-        let handle = core.handle();
+        let mut handle = core.handle();
+        handle.executor = Some(Arc::downgrade(&executor));
         let driver = Arc::new(Self {
             core,
             executor,
@@ -628,5 +654,14 @@ impl<T: ScheduleTypes> AsyncGroup<T> {
         if let Next::RunContinuation = self.core.unit_done(unit, result) {
             self.schedule(Unit::Continuation, None);
         }
+    }
+}
+
+impl<T: ScheduleTypes> std::fmt::Debug for TaskGroupHandle<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskGroupHandle")
+            .field("done", &self.is_done())
+            .field("detached", &self.detached)
+            .finish_non_exhaustive()
     }
 }

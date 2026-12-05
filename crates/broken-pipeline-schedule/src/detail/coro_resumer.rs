@@ -24,6 +24,11 @@ impl CoroResumer {
     pub(crate) fn watch(&self, counter: &std::sync::Arc<super::ready_counter::ReadyCounter>) {
         self.inner.watch(counter);
     }
+
+    #[cfg(test)]
+    pub(crate) fn num_watched(&self) -> usize {
+        self.inner.num_watched()
+    }
 }
 
 impl Resumer for CoroResumer {
@@ -37,5 +42,13 @@ impl Resumer for CoroResumer {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+impl std::fmt::Debug for CoroResumer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoroResumer")
+            .field("resumed", &broken_pipeline::Resumer::is_resumed(self))
+            .finish_non_exhaustive()
     }
 }

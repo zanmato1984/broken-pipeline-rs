@@ -66,11 +66,16 @@ assert!(status.is_finished());
 backends start, their frontends run, then the stage's `dop` task instances drive every
 channel into the sink), then the sink's frontends (for example building a hash table
 from what the sink ingested), and finally waits for the backends. It stops at the
-first group that fails; a backend that fails while a stage runs cancels that stage
-(which may be waiting for the backend's data). Before returning, it cancels the
-backends still running and waits for them. `run_pipeline_with` takes a
+first group that fails and reports the first failure to occur; a backend that fails
+while a stage runs cancels that stage (which may be waiting for the backend's data).
+Before returning, it cancels the backends still running and waits for them. Backends
+must therefore end on their own: one written as a service that runs until cancelled
+keeps a successful run from returning. `run_pipeline_with` takes a
 `CancellationToken`, so another thread can stop the run (a query abort, a satisfied
-`LIMIT`). A host that wants another policy can schedule the same task groups itself
+`LIMIT`); one token may stop several runs, such as both sides of a join. A task must
+not wait for a group of the `AsyncDualPoolScheduler` that runs it (it would hold a
+worker that group may need); such a wait returns `ScheduleError::WaitFromPoolWorker`
+instead of deadlocking. A host that wants another policy can schedule the same task groups itself
 (`PipelineExec::sink`, `Pipelinexe::source_execs`, `Pipelinexe::pipe_exec`).
 
 A complete, runnable example (operators included) is in the `broken-pipeline` crate

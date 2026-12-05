@@ -7,6 +7,8 @@
 //! until the task is woken or its group is cancelled.)
 
 pub mod callback_resumer;
+#[cfg(test)]
+mod churn_tests;
 pub mod conditional_awaiter;
 pub mod coro_awaiter;
 pub mod coro_resumer;

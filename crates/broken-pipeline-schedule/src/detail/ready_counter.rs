@@ -198,6 +198,15 @@ macro_rules! define_awaiter {
             }
         }
 
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($name))
+                    .field("ready", &self.is_ready())
+                    .field("resumers", &self.resumers.len())
+                    .finish_non_exhaustive()
+            }
+        }
+
         impl broken_pipeline::Awaiter for $name {
             fn as_any(&self) -> &dyn std::any::Any {
                 self

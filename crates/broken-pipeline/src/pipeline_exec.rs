@@ -31,6 +31,7 @@
 //! stages ([`Pipelinexe::drains`]).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -871,5 +872,63 @@ impl Drop for CancelOnPanic<'_> {
         if std::thread::panicking() {
             self.0.store(true, Ordering::Release);
         }
+    }
+}
+
+impl<T: PipelineTypes> fmt::Debug for SourceExec<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SourceExec")
+            .field("frontend", &self.frontend)
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+impl<T: PipelineTypes> fmt::Debug for SinkExec<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SinkExec")
+            .field("frontend", &self.frontend)
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+/// Operators print as their names.
+impl<T: PipelineTypes> fmt::Debug for Pipelinexe<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pipelinexe")
+            .field("name", &self.name)
+            .field("channels", &self.channels)
+            .field(
+                "implicit_sources",
+                &self
+                    .implicit_sources
+                    .iter()
+                    .map(|source| source.name())
+                    .collect::<Vec<_>>(),
+            )
+            .field("sink", &self.sink.name())
+            .field("dop", &self.dop)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: PipelineTypes> fmt::Debug for PipelineExec<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PipelineExec")
+            .field("name", &self.name)
+            .field("dop", &self.dop)
+            .field("sink", &self.sink)
+            .field("pipelinexes", &self.pipelinexes)
+            .finish()
+    }
+}
+
+impl<T: PipelineTypes> fmt::Debug for PipeExec<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PipeExec")
+            .field("name", &self.name)
+            .field("dop", &self.dop)
+            .finish_non_exhaustive()
     }
 }

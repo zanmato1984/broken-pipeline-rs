@@ -68,6 +68,9 @@ pub enum ScheduleError {
         /// OS error description.
         reason: String,
     },
+    /// A worker thread of a pool-based scheduler waited for a group that the same pools
+    /// run, which could deadlock; the group was cancelled instead.
+    WaitFromPoolWorker,
 }
 
 impl fmt::Display for ScheduleError {
@@ -100,6 +103,11 @@ impl fmt::Display for ScheduleError {
             Self::ThreadSpawnFailed { reason } => {
                 write!(f, "failed to spawn scheduler thread: {reason}")
             }
+            Self::WaitFromPoolWorker => write!(
+                f,
+                "a pool worker waited for a task group of its own pools (it could \
+                 deadlock); the group was cancelled"
+            ),
         }
     }
 }

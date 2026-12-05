@@ -1,5 +1,6 @@
 //! The logical pipeline graph: channels feeding one shared sink.
 
+use std::fmt;
 use std::sync::Arc;
 
 use crate::operator::{SharedPipeOp, SharedSinkOp, SharedSourceOp};
@@ -115,5 +116,34 @@ impl<T: PipelineTypes> Pipeline<T> {
     /// The shared sink.
     pub fn sink(&self) -> &SharedSinkOp<T> {
         &self.sink
+    }
+}
+
+/// Operators print as their names.
+impl<T: PipelineTypes> fmt::Debug for PipelineChannel<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PipelineChannel")
+            .field("input_id", &self.input_id)
+            .field("source", &self.source.name())
+            .field(
+                "pipes",
+                &self
+                    .pipes
+                    .iter()
+                    .map(|pipe| pipe.name())
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+/// Operators print as their names.
+impl<T: PipelineTypes> fmt::Debug for Pipeline<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pipeline")
+            .field("name", &self.name)
+            .field("channels", &self.channels)
+            .field("sink", &self.sink.name())
+            .finish()
     }
 }

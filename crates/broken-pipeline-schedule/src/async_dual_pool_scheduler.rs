@@ -26,6 +26,12 @@ use crate::traits::{ScheduleError, ScheduleTypes};
 ///
 /// The pools are shared by every clone of the scheduler and stay alive while any
 /// scheduled group is still running.
+///
+/// A task must not wait for another group of the same scheduler (with
+/// [`TaskGroupHandle::wait`], [`Scheduler::schedule_and_wait`] or
+/// [`crate::run_pipeline`]): the waiting task would hold a worker the other group may
+/// need. Such a wait returns [`ScheduleError::WaitFromPoolWorker`] instead of blocking.
+/// Have the task return `Blocked` on a resumer that the other group resumes instead.
 pub struct AsyncDualPoolScheduler<T: ScheduleTypes> {
     pools: Result<Arc<DualPools>, ScheduleError>,
     record_statuses: bool,
@@ -71,6 +77,10 @@ impl Executor for DualPools {
 
     fn inline_continue_budget(&self) -> usize {
         INLINE_CONTINUE_BUDGET
+    }
+
+    fn is_current_worker(&self) -> bool {
+        self.cpu.is_current() || self.io.is_current()
     }
 }
 

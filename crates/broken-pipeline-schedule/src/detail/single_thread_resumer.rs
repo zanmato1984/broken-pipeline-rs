@@ -25,6 +25,11 @@ impl SingleThreadResumer {
     pub(crate) fn watch(&self, counter: &std::sync::Arc<super::ready_counter::ReadyCounter>) {
         self.inner.watch(counter);
     }
+
+    #[cfg(test)]
+    pub(crate) fn num_watched(&self) -> usize {
+        self.inner.num_watched()
+    }
 }
 
 impl Resumer for SingleThreadResumer {
@@ -38,5 +43,13 @@ impl Resumer for SingleThreadResumer {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+impl std::fmt::Debug for SingleThreadResumer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleThreadResumer")
+            .field("resumed", &broken_pipeline::Resumer::is_resumed(self))
+            .finish_non_exhaustive()
     }
 }

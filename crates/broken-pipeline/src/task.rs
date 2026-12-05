@@ -454,3 +454,41 @@ impl<T: PipelineTypes> TaskGroup<T> {
         self.continuation.as_ref()
     }
 }
+
+/// Prints the input id; the query context and factories are left out.
+impl<T: PipelineTypes> fmt::Debug for TaskContext<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskContext")
+            .field("input_id", &self.input_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: PipelineTypes> fmt::Debug for Task<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Task")
+            .field("name", &self.name)
+            .field("hint", &self.hint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: PipelineTypes> fmt::Debug for Continuation<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Continuation")
+            .field("name", &self.name)
+            .field("hint", &self.hint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: PipelineTypes> fmt::Debug for TaskGroup<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskGroup")
+            .field("name", &self.name)
+            .field("task", &self.task)
+            .field("num_tasks", &self.num_tasks)
+            .field("continuation", &self.continuation)
+            .finish()
+    }
+}

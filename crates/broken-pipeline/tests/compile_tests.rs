@@ -239,9 +239,7 @@ fn compile_rejects_a_source_shared_by_two_channels() {
         ],
         sink,
     );
-    let error = compile(&pipeline, 1)
-        .err()
-        .expect("a shared source is rejected");
+    let error = compile(&pipeline, 1).expect_err("a shared source is rejected");
     assert_eq!(
         error,
         CompileError::SharedSource {
@@ -450,9 +448,7 @@ fn compile_rejects_a_pipe_twice_in_one_channel() {
         )],
         sink,
     );
-    let error = compile(&pipeline, 1)
-        .err()
-        .expect("a looped pipe is rejected");
+    let error = compile(&pipeline, 1).expect_err("a looped pipe is rejected");
     assert_eq!(
         error,
         CompileError::PipeRepeated {
@@ -490,9 +486,7 @@ fn compile_rejects_channels_that_diverge_after_a_shared_pipe() {
         ],
         sink,
     );
-    let error = compile(&pipeline, 1)
-        .err()
-        .expect("diverging channels are rejected");
+    let error = compile(&pipeline, 1).expect_err("diverging channels are rejected");
     assert_eq!(
         error,
         CompileError::SharedPipeDiverges {
@@ -515,7 +509,7 @@ fn compile_rejects_zero_dop() {
         vec![PipelineChannel::new(source("Source", &traces), vec![])],
         sink,
     );
-    let error = compile(&pipeline, 0).err().expect("dop 0 is rejected");
+    let error = compile(&pipeline, 0).expect_err("dop 0 is rejected");
     assert_eq!(
         error,
         CompileError::ZeroDop {

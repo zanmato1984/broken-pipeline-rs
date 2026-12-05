@@ -1527,3 +1527,269 @@ fn a_token_cancelled_before_the_run_starts_nothing() {
         assert_eq!(calls.load(Ordering::SeqCst), 0, "{name}");
     }
 }
+
+type BackendStep = dyn Fn(&TaskContext<Types>) -> Result<TaskStatus> + Send + Sync;
+
+/// A source that emits nothing and has a backend running `backend`.
+struct SourceWithBackend {
+    name: &'static str,
+    backend: Arc<BackendStep>,
+}
+
+impl SourceOperator<Types> for SourceWithBackend {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn source(&self, _: &TaskContext<Types>, _: ThreadId) -> Result<OpOutput<i64>> {
+        Ok(OpOutput::Finished(None))
+    }
+    fn backend(&self) -> Option<TaskGroup<Types>> {
+        let backend = Arc::clone(&self.backend);
+        let task = Task::with_hint(self.name, move |ctx, _| backend(ctx), TaskHint::io());
+        Some(TaskGroup::new(self.name, task, 1))
+    }
+}
+
+/// Emits a batch every `step` until the plan is cancelled.
+struct SlowEndlessSource {
+    step: Duration,
+}
+
+impl SourceOperator<Types> for SlowEndlessSource {
+    fn name(&self) -> &str {
+        "SlowEndlessSource"
+    }
+    fn source(&self, _: &TaskContext<Types>, _: ThreadId) -> Result<OpOutput<i64>> {
+        thread::sleep(self.step);
+        Ok(OpOutput::SourcePipeHasMore(1))
+    }
+}
+
+/// Discards batches; no frontend or backend.
+struct PlainSink;
+
+impl SinkOperator<Types> for PlainSink {
+    fn name(&self) -> &str {
+        "PlainSink"
+    }
+    fn sink(&self, _: &TaskContext<Types>, _: ThreadId, _: Option<i64>) -> Result<OpOutput<i64>> {
+        Ok(OpOutput::PipeSinkNeedsMore)
+    }
+}
+
+fn source_with_backend(
+    name: &'static str,
+    backend: impl Fn(&TaskContext<Types>) -> Result<TaskStatus> + Send + Sync + 'static,
+) -> SharedSourceOp<Types> {
+    Arc::new(SourceWithBackend {
+        name,
+        backend: Arc::new(backend),
+    })
+}
+
+// B2 fails first; B1, started before it, fails right after (because of B2, say) while
+// the stage is still finishing the step it was in when B2 cancelled it. The run must
+// report B2's error, the first to occur, not B1's.
+#[test]
+fn run_pipeline_reports_the_backend_that_failed_first() {
+    for (name, scheduler) in all_schedulers() {
+        let b2_failed = Arc::new(AtomicBool::new(false));
+        let b1 = {
+            let b2_failed = Arc::clone(&b2_failed);
+            source_with_backend("B1", move |_| {
+                while !b2_failed.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                thread::sleep(Duration::from_millis(2)); // B2's failure is recorded first
+                Err("B1 failed".to_string())
+            })
+        };
+        let b2 = source_with_backend("B2", move |_| {
+            thread::sleep(Duration::from_millis(10)); // the stage runs first
+            b2_failed.store(true, Ordering::SeqCst);
+            Err("B2 failed".to_string())
+        });
+        let slow: SharedSourceOp<Types> = Arc::new(SlowEndlessSource {
+            step: Duration::from_millis(40),
+        });
+        let pipeline = Pipeline::<Types>::new(
+            "TwoBackends",
+            vec![
+                PipelineChannel::new(b1, vec![]),
+                PipelineChannel::new(b2, vec![]),
+                PipelineChannel::new(slow, vec![]),
+            ],
+            Arc::new(PlainSink),
+        );
+        let exec = compile(&pipeline, 1).expect("valid pipeline");
+        let status = with_timeout(name, move || {
+            run_pipeline(scheduler.as_scheduler(), &exec, &scheduler.ctx())
+        });
+        assert_eq!(status.err().as_deref(), Some("B2 failed"), "{name}");
+    }
+}
+
+// The run waits for backend B1 (blocked until cancelled) when B2 fails: B1 is cancelled
+// because of B2, and B2's error is reported, not B1's `Cancelled`.
+#[test]
+fn run_pipeline_reports_a_backend_failure_over_the_backend_it_cancelled() {
+    for (name, scheduler) in all_schedulers() {
+        let b1 = source_with_backend("B1", |ctx| {
+            let resumer = ctx.make_resumer()?;
+            Ok(TaskStatus::Blocked(ctx.make_awaiter(vec![resumer])?))
+        });
+        let b2 = source_with_backend("B2", |_| {
+            thread::sleep(Duration::from_millis(20)); // the run waits for B1 by now
+            Err("B2 failed".to_string())
+        });
+        let pipeline = Pipeline::<Types>::new(
+            "TwoBackends",
+            vec![
+                PipelineChannel::new(b1, vec![]),
+                PipelineChannel::new(b2, vec![]),
+            ],
+            Arc::new(PlainSink),
+        );
+        let exec = compile(&pipeline, 2).expect("valid pipeline");
+        let status = with_timeout(name, move || {
+            run_pipeline(scheduler.as_scheduler(), &exec, &scheduler.ctx())
+        });
+        assert_eq!(status.err().as_deref(), Some("B2 failed"), "{name}");
+    }
+}
+
+// Both sides of a join, say: two runs on two threads share one token.
+#[test]
+fn one_token_cancels_every_run_using_it() {
+    for (name, scheduler) in all_schedulers() {
+        let scheduler: Arc<dyn Harness> = Arc::from(scheduler);
+        let token = CancellationToken::new();
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let exec = compile(&stuck_pipeline(&calls), 2).expect("valid pipeline");
+                let (scheduler, token) = (Arc::clone(&scheduler), token.clone());
+                let (tx, rx) = std::sync::mpsc::channel();
+                thread::spawn(move || {
+                    let ctx = scheduler.ctx();
+                    let _ = tx.send(run_pipeline_with(
+                        scheduler.as_scheduler(),
+                        &exec,
+                        &ctx,
+                        &token,
+                    ));
+                });
+                (calls, rx)
+            })
+            .collect();
+        // Cancel once both stages are blocked.
+        for (calls, _) in &runs {
+            wait_until(name, "both runs block", || {
+                calls.load(Ordering::SeqCst) >= 2
+            });
+        }
+        token.cancel();
+        for (_, rx) in runs {
+            let status = rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{name}: a run sharing the token did not stop"));
+            assert!(matches!(status, Ok(TaskStatus::Cancelled)), "{name}");
+        }
+    }
+}
+
+fn trivial_group(name: &str) -> TaskGroup<Types> {
+    TaskGroup::new(name, Task::new(name, |_, _| Ok(TaskStatus::Finished)), 1)
+}
+
+// A task waiting for a group of its own pools would hold a worker that group needs:
+// with every worker waiting, nothing runs it. The wait fails instead of deadlocking.
+#[test]
+fn a_pool_worker_waiting_for_its_own_pools_gets_an_error_not_a_deadlock() {
+    let refused = ScheduleError::WaitFromPoolWorker.to_string();
+    for cpu_threads in [1, 4] {
+        let scheduler = Arc::new(AsyncDualPoolScheduler::<Types>::new(cpu_threads, 1));
+        let inner = Arc::clone(&scheduler);
+        let outer = TaskGroup::new(
+            "Outer",
+            Task::new("Outer", move |_, _| {
+                inner.schedule_and_wait(trivial_group("Inner"), ())
+            }),
+            cpu_threads,
+        );
+        let status = with_timeout("async_dual_pool", move || {
+            scheduler.schedule_and_wait(outer, ())
+        });
+        assert_eq!(
+            status.err(),
+            Some(refused.clone()),
+            "{cpu_threads} CPU threads"
+        );
+    }
+
+    // The same through run_pipeline, from the sink's frontend.
+    let scheduler = Arc::new(AsyncDualPoolScheduler::<Types>::new(2, 1));
+    let inner = Arc::clone(&scheduler);
+    let outer = TaskGroup::new(
+        "Outer",
+        Task::new("Outer", move |_, _| {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let exec = compile(&stuck_pipeline(&calls), 1).expect("valid pipeline");
+            run_pipeline(&*inner, &exec, &inner.make_task_context(()))
+        }),
+        1,
+    );
+    let status = with_timeout("async_dual_pool", move || {
+        scheduler.schedule_and_wait(outer, ())
+    });
+    assert_eq!(status.err(), Some(refused));
+}
+
+// Other waits from a worker are fine: on another scheduler's pools, and on a
+// scheduler that gives every group workers of its own.
+#[test]
+fn a_task_may_wait_for_a_group_that_other_workers_run() {
+    let other = Arc::new(AsyncDualPoolScheduler::<Types>::new(1, 1));
+    let scheduler = AsyncDualPoolScheduler::<Types>::new(1, 1);
+    let outer = TaskGroup::new(
+        "Outer",
+        Task::new("Outer", move |_, _| {
+            other.schedule_and_wait(trivial_group("Inner"), ())
+        }),
+        1,
+    );
+    let status = with_timeout("async_dual_pool", move || {
+        scheduler.schedule_and_wait(outer, ())
+    });
+    assert!(matches!(status, Ok(TaskStatus::Finished)), "{status:?}");
+
+    for (name, scheduler) in [
+        (
+            "parallel_coro",
+            Arc::new(ParallelCoroScheduler::<Types>::with_max_workers(1))
+                as Arc<dyn Scheduler<Types> + Send + Sync>,
+        ),
+        (
+            "sequential_coro",
+            Arc::new(SequentialCoroScheduler::<Types>::default()),
+        ),
+        (
+            "naive",
+            Arc::new(NaiveParallelScheduler::<Types>::default()),
+        ),
+    ] {
+        let inner = Arc::clone(&scheduler);
+        let outer = TaskGroup::new(
+            "Outer",
+            Task::new("Outer", move |_, _| {
+                inner.schedule_and_wait(trivial_group("Inner"), ())
+            }),
+            2,
+        );
+        let status = with_timeout(name, move || scheduler.schedule_and_wait(outer, ()));
+        assert!(
+            matches!(status, Ok(TaskStatus::Finished)),
+            "{name}: {status:?}"
+        );
+    }
+}

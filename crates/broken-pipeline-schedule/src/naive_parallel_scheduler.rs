@@ -164,3 +164,11 @@ impl Signal {
         }
     }
 }
+
+impl<T: ScheduleTypes> std::fmt::Debug for NaiveParallelScheduler<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NaiveParallelScheduler")
+            .field("record_statuses", &self.record_statuses)
+            .finish()
+    }
+}

@@ -64,6 +64,12 @@ impl Executor for GroupPool {
     fn inline_continue_budget(&self) -> usize {
         INLINE_CONTINUE_BUDGET
     }
+
+    // Each group has workers of its own, so only a group's own task could wait from
+    // one; waiting for another group of the scheduler is fine.
+    fn is_current_worker(&self) -> bool {
+        self.pool.is_current()
+    }
 }
 
 impl<T: ScheduleTypes> ParallelCoroScheduler<T> {
@@ -121,5 +127,14 @@ impl<T: ScheduleTypes> Scheduler<T> for ParallelCoroScheduler<T> {
                 core.handle()
             }
         }
+    }
+}
+
+impl<T: ScheduleTypes> std::fmt::Debug for ParallelCoroScheduler<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParallelCoroScheduler")
+            .field("max_workers", &self.max_workers)
+            .field("record_statuses", &self.record_statuses)
+            .finish()
     }
 }

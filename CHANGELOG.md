@@ -36,6 +36,14 @@ version; neither is published yet.
   moved fewer batches in total than one. The tagged context is now kept per lane and
   channel, and per-lane state is cache-padded: time per batch of a lane stays flat
   from 1 to 8 lanes (`benches/lane_scaling.rs`).
+- `run_pipeline` reported the failed backend that started first, not the one that
+  failed first: when a backend failed because another one had, the first failure
+  was masked. It now reports the first group to fail.
+- One `CancellationToken` shared by concurrent runs (both sides of a join) stopped
+  only one of them. It now stops every run using it.
+- A task of an `AsyncDualPoolScheduler` that waited for another group of the same
+  scheduler could deadlock once every worker waited. Such a wait now returns
+  `ScheduleError::WaitFromPoolWorker` (and cancels the group) instead of blocking.
 
 ### Changed
 
@@ -63,10 +71,17 @@ version; neither is published yet.
   running at the time; the backends still running are cancelled and waited for
   before it returns. `run_pipeline_with` and `CancellationToken` stop a run from
   another thread.
-- `TaskHint::cpu()` and `TaskHint::io()`; `Display` for `TaskStatus`.
+- `TaskHint::cpu()` and `TaskHint::io()`; `Display` for `TaskStatus`; `Debug` for
+  every public type.
 - API documentation for every public item, a runnable crate-level example, the
   `union_all` example of the schedule crate, and a std-only scheduler benchmark
   (`cargo bench`).
 - Tests ported from the C++ protocol matrix, scheduler behavior and stress tests,
   and a CI matrix over Linux and macOS, both feature sets, clippy, rustdoc and the
   MSRV.
+- Randomized tests (`tests/randomized_tests.rs` of the schedule crate): random
+  topologies whose operators check their per-lane contract on every call, run on
+  every scheduler plainly, with an injected failure and with a token cancel; and
+  `run_pipeline_with` with frontends, feeding backends, random failures and cancels.
+  `BP_RANDOMIZED_SEEDS` runs more seeds.
+- The docs state that a backend must end on its own (`run_pipeline` waits for it).

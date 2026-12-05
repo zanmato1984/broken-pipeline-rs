@@ -53,6 +53,12 @@ impl Executor for DriverThread {
     fn inline_continue_budget(&self) -> usize {
         0
     }
+
+    // Each group has workers of its own, so only a group's own task could wait from
+    // one; waiting for another group of the scheduler is fine.
+    fn is_current_worker(&self) -> bool {
+        self.pool.is_current()
+    }
 }
 
 impl<T: ScheduleTypes> SequentialCoroScheduler<T> {
@@ -96,5 +102,13 @@ impl<T: ScheduleTypes> Scheduler<T> for SequentialCoroScheduler<T> {
                 core.handle()
             }
         }
+    }
+}
+
+impl<T: ScheduleTypes> std::fmt::Debug for SequentialCoroScheduler<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SequentialCoroScheduler")
+            .field("record_statuses", &self.record_statuses)
+            .finish()
     }
 }

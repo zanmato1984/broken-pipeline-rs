@@ -22,4 +22,11 @@ impl PipelineTypes for ArrowTypes {
     type Batch = Batch;
     type Error = Error;
     type Context = ();
+
+    /// Protocol violations fail the plan with [`ArrowError::InvalidArgumentError`].
+    fn protocol_error(message: &str) -> Option<Self::Error> {
+        Some(ArrowError::InvalidArgumentError(format!(
+            "operator protocol violation: {message}"
+        )))
+    }
 }

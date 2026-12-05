@@ -15,7 +15,12 @@ It keeps the same layering as the C++ tree:
 - `crates/broken-pipeline`
   - generic core protocol modeled after the C++ headers (`PipelineTypes` plays the
     role of the C++ `Traits`)
-  - pipeline compilation with implicit-source stage splitting
+  - pipeline compilation with implicit-source stage splitting; stages are ordered by
+    dependency, so an implicit source runs only after its pipe has seen all of its input
+    (also when several channels share the pipe)
+  - operators that break the output protocol panic, or fail the plan with an error if
+    the binding defines `PipelineTypes::protocol_error` (the Arrow binding does); an
+    operator panic cancels the plan
   - `PipeExec` small-step runtime: every task instance owns its state, so a stage
     runs `dop` task instances truly in parallel
   - Apache Arrow binding under `broken_pipeline::traits::arrow` (feature `arrow`)

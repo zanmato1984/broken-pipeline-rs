@@ -45,7 +45,9 @@ pub enum OpOutput<B> {
     PipeYieldBack,
     /// End of stream, optionally with a final batch.
     Finished(Option<B>),
-    /// Cancellation marker used by the reference runtime.
+    /// Cancellation marker the reference runtime uses internally. Operators must not
+    /// return it: doing so is a protocol violation (see
+    /// [`PipelineTypes::protocol_error`]).
     Cancelled,
 }
 
@@ -185,10 +187,14 @@ pub trait PipeOperator<T: PipelineTypes>: Send + Sync {
         _ctx: &TaskContext<T>,
         _thread_id: ThreadId,
     ) -> BpResult<OpOutput<T::Batch>, T> {
-        panic!(
+        let message = format!(
             "pipe '{}' reports has_drain() but does not implement drain()",
             self.name()
-        )
+        );
+        match T::protocol_error(&message) {
+            Some(error) => Err(error),
+            None => panic!("operator protocol violation: {message}"),
+        }
     }
 
     /// Returning a source splits the pipeline here: the operators after this pipe

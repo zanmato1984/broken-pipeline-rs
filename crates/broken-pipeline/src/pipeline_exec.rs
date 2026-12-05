@@ -309,6 +309,9 @@ impl<T: PipelineTypes> ExecState<T> {
         if self.cancelled.load(Ordering::Acquire) {
             return Ok(TaskStatus::Cancelled);
         }
+        // An operator panic cancels the plan, as an error does: later calls return
+        // `Cancelled` instead of resuming a lane whose state the panic interrupted.
+        let _cancel_on_panic = CancelOnPanic(&self.cancelled);
 
         let thread_id = task_id as ThreadId;
         let mut guard = self.tasks[task_id]
@@ -506,7 +509,9 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
                 OpOutput::SourcePipeHasMore(batch) => {
                     return self.pipe_step(&input_ctx, thread_id, local, 0, Some(batch));
                 }
-                other => panic!("invalid source output: {}", other.label()),
+                other => {
+                    return violation::<T>(format!("invalid source output: {}", other.label()))
+                }
             }
         }
 
@@ -516,7 +521,10 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
 
             if local.yielded {
                 if !matches!(drain_out, OpOutput::PipeYieldBack) {
-                    panic!("drain yield handshake must resume with PIPE_YIELD_BACK");
+                    return violation::<T>(format!(
+                        "drain yield handshake must resume with PIPE_YIELD_BACK, got {}",
+                        drain_out.label()
+                    ));
                 }
                 local.yielded = false;
                 return Ok(OpOutput::PipeYieldBack);
@@ -543,7 +551,7 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
                         );
                     }
                 }
-                other => panic!("invalid drain output: {}", other.label()),
+                other => return violation::<T>(format!("invalid drain output: {}", other.label())),
             }
         }
 
@@ -563,7 +571,10 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
 
             if local.yielded {
                 if !matches!(out, OpOutput::PipeYieldBack) {
-                    panic!("pipe yield handshake must resume with PIPE_YIELD_BACK");
+                    return violation::<T>(format!(
+                        "pipe yield handshake must resume with PIPE_YIELD_BACK, got {}",
+                        out.label()
+                    ));
                 }
                 local.pipe_stack.push(index);
                 local.yielded = false;
@@ -588,7 +599,7 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
                     local.pipe_stack.push(index);
                     input = Some(batch);
                 }
-                other => panic!("invalid pipe output: {}", other.label()),
+                other => return violation::<T>(format!("invalid pipe output: {}", other.label())),
             }
         }
 
@@ -608,7 +619,28 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
                 local.sinking = true;
                 Ok(OpOutput::Blocked(resumer))
             }
-            other => panic!("invalid sink output: {}", other.label()),
+            other => violation::<T>(format!("invalid sink output: {}", other.label())),
+        }
+    }
+}
+
+/// Reports an operator output that breaks the protocol: an error if the binding
+/// defines [`PipelineTypes::protocol_error`], a panic otherwise. Either way the caller
+/// cancels the plan, as for any operator error.
+fn violation<T: PipelineTypes>(message: String) -> BpResult<OpOutput<T::Batch>, T> {
+    match T::protocol_error(&message) {
+        Some(error) => Err(error),
+        None => panic!("operator protocol violation: {message}"),
+    }
+}
+
+/// Sets the flag if dropped during a panic.
+struct CancelOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for CancelOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Release);
         }
     }
 }

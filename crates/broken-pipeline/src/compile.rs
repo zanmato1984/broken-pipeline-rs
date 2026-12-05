@@ -1,6 +1,6 @@
 //! Pipeline compilation: splitting a pipeline into stages at implicit sources.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::operator::SharedSourceOp;
@@ -11,91 +11,119 @@ use crate::types::PipelineTypes;
 /// Compiles `pipeline` into ordered stages ([`Pipelinexe`]s) for `dop` task
 /// instances each.
 ///
-/// A pipe whose [`crate::PipeOperator::implicit_source`] returns a source splits its
-/// channel: the operators after it form a channel in a later stage, rooted at the
-/// implicit source. Stage 0 holds every original channel. Implicit sources are owned
-/// by the stage that runs them.
+/// A pipe whose [`crate::PipeOperator::implicit_source`] returns a source splits the
+/// pipeline: a new channel, rooted at the implicit source and continuing with the pipes
+/// after that pipe (in the first channel that lists it), runs in a later stage. That
+/// stage comes after every stage in which the pipe receives input, so the implicit
+/// source runs only once the pipe has seen all of its input, even when several
+/// channels share the pipe. Stage 0 holds the pipeline's own channels; each further
+/// stage is one past the latest stage feeding any of its channels. Implicit sources
+/// are owned by the stage that runs them.
 ///
 /// # Panics
 ///
-/// Panics if the same source operator (the same `Arc`) feeds more than one channel:
-/// every channel needs its own source.
+/// - if `dop` is 0;
+/// - if the same source operator (the same `Arc`) feeds more than one channel: every
+///   channel needs its own source;
+/// - if a pipe appears twice on one path, so that it would feed its own implicit
+///   source.
 pub fn compile<T: PipelineTypes>(pipeline: &Pipeline<T>, dop: usize) -> PipelineExec<T> {
-    let mut topology = HashMap::<usize, TopologyEntry<T>>::new();
-    let mut sources_keep_order = Vec::<usize>::new();
-    let mut implicit_sources_keepalive = HashMap::<usize, SharedSourceOp<T>>::new();
-    let mut pipe_source_map = HashMap::<usize, SharedSourceOp<T>>::new();
+    assert!(
+        dop > 0,
+        "pipeline '{}': dop must be at least 1",
+        pipeline.name()
+    );
 
+    // Every channel that will run: the pipeline's own, then one per implicit source.
+    let mut channels = Vec::<CompiledChannel<T>>::new();
+    let mut sources = HashSet::<usize>::new();
     for channel in pipeline.channels() {
-        let mut stage_id = 0usize;
-        let source_id = arc_id(channel.source());
         assert!(
-            !topology.contains_key(&source_id),
+            sources.insert(arc_id(channel.source())),
             "pipeline '{}': source '{}' feeds more than one channel",
             pipeline.name(),
             channel.source().name(),
         );
-        topology.insert(
-            source_id,
-            TopologyEntry {
-                stage_id,
-                channel: channel.clone(),
-            },
-        );
-        sources_keep_order.push(source_id);
-        stage_id += 1;
+        channels.push(CompiledChannel {
+            channel: channel.clone(),
+            implicit_source: None,
+            feeders: Vec::new(),
+        });
+    }
 
-        for (index, pipe) in channel.pipes().iter().enumerate() {
-            let pipe_id = arc_id(pipe);
-            if let Some(implicit_source) = pipe_source_map.get(&pipe_id) {
-                let implicit_source_id = arc_id(implicit_source);
-                if let Some(entry) = topology.get_mut(&implicit_source_id) {
-                    if entry.stage_id < stage_id {
-                        entry.stage_id = stage_id;
-                        stage_id += 1;
-                    }
+    // Walk every channel, derived ones included (they are appended as found). A pipe's
+    // implicit source is asked for once; its channel is fed by every channel that runs
+    // the pipe.
+    let mut implicit_channel_of_pipe = HashMap::<usize, Option<usize>>::new();
+    let mut index = 0;
+    while index < channels.len() {
+        let pipes = channels[index].channel.pipes().to_vec();
+        let input_id = channels[index].channel.input_id();
+        for (position, pipe) in pipes.iter().enumerate() {
+            let target = match implicit_channel_of_pipe.get(&arc_id(pipe)) {
+                Some(target) => *target,
+                None => {
+                    let target = pipe.implicit_source().map(|implicit_source| {
+                        let tail = pipes[position + 1..].to_vec();
+                        let channel = match input_id {
+                            Some(input_id) => PipelineChannel::with_input_id(
+                                input_id,
+                                Arc::clone(&implicit_source),
+                                tail,
+                            ),
+                            None => PipelineChannel::new(Arc::clone(&implicit_source), tail),
+                        };
+                        channels.push(CompiledChannel {
+                            channel,
+                            implicit_source: Some(implicit_source),
+                            feeders: Vec::new(),
+                        });
+                        channels.len() - 1
+                    });
+                    implicit_channel_of_pipe.insert(arc_id(pipe), target);
+                    target
                 }
-                continue;
-            }
-
-            if let Some(implicit_source) = pipe.implicit_source() {
-                let implicit_source_id = arc_id(&implicit_source);
-                pipe_source_map.insert(pipe_id, Arc::clone(&implicit_source));
-                let derived_channel = match channel.input_id() {
-                    Some(input_id) => PipelineChannel::with_input_id(
-                        input_id,
-                        Arc::clone(&implicit_source),
-                        channel.pipes()[index + 1..].to_vec(),
-                    ),
-                    None => PipelineChannel::new(
-                        Arc::clone(&implicit_source),
-                        channel.pipes()[index + 1..].to_vec(),
-                    ),
-                };
-                topology.insert(
-                    implicit_source_id,
-                    TopologyEntry {
-                        stage_id,
-                        channel: derived_channel,
-                    },
-                );
-                sources_keep_order.push(implicit_source_id);
-                implicit_sources_keepalive.insert(implicit_source_id, implicit_source);
-                stage_id += 1;
+            };
+            if let Some(target) = target {
+                channels[target].feeders.push(index);
             }
         }
+        index += 1;
+    }
+
+    // Stage of a channel: 0 for the pipeline's own, else one past its latest feeder
+    // (the longest path). Relaxation reaches the fixed point within one round per
+    // channel unless the feeding relation has a cycle.
+    let mut stages = vec![0usize; channels.len()];
+    let mut rounds = 0;
+    loop {
+        let mut changed = false;
+        for target in 0..channels.len() {
+            for &feeder in &channels[target].feeders {
+                if stages[target] <= stages[feeder] {
+                    stages[target] = stages[feeder] + 1;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        rounds += 1;
+        assert!(
+            rounds <= channels.len(),
+            "pipeline '{}': a pipe appears twice on one path and would feed its own \
+             implicit source",
+            pipeline.name(),
+        );
     }
 
     let mut pipelinexe_infos =
         BTreeMap::<usize, (Vec<SharedSourceOp<T>>, Vec<PipelineChannel<T>>)>::new();
-    for source_id in sources_keep_order {
-        if let Some(entry) = topology.remove(&source_id) {
-            let stage = pipelinexe_infos.entry(entry.stage_id).or_default();
-            if let Some(implicit_source) = implicit_sources_keepalive.remove(&source_id) {
-                stage.0.push(implicit_source);
-            }
-            stage.1.push(entry.channel);
-        }
+    for (compiled, stage_id) in channels.into_iter().zip(stages) {
+        let stage = pipelinexe_infos.entry(stage_id).or_default();
+        stage.0.extend(compiled.implicit_source);
+        stage.1.push(compiled.channel);
     }
 
     let pipelinexes = pipelinexe_infos
@@ -119,9 +147,12 @@ pub fn compile<T: PipelineTypes>(pipeline: &Pipeline<T>, dop: usize) -> Pipeline
     PipelineExec::new(pipeline.name().to_string(), sink, pipelinexes, dop)
 }
 
-struct TopologyEntry<T: PipelineTypes> {
-    stage_id: usize,
+struct CompiledChannel<T: PipelineTypes> {
     channel: PipelineChannel<T>,
+    /// The implicit source the channel is rooted at, for a derived channel.
+    implicit_source: Option<SharedSourceOp<T>>,
+    /// The channels that run the pipe whose implicit source this channel is rooted at.
+    feeders: Vec<usize>,
 }
 
 fn arc_id<T: ?Sized>(value: &Arc<T>) -> usize {

@@ -30,6 +30,18 @@ pub trait PipelineTypes {
     type Error;
     /// Query-level state reachable from every [`crate::TaskContext`].
     type Context: Send + Sync + 'static;
+
+    /// Turns a broken operator protocol into an error: an operator returned an output
+    /// its role does not allow (see [`crate::OpOutput`]), such as a sink returning
+    /// `PipeEven` or any operator returning `Cancelled`.
+    ///
+    /// The default returns `None` and the runtime panics with `message`, because
+    /// carrying on would drop or misroute batches. Return `Some(error)` to fail the
+    /// plan with `error` instead, exactly as if the operator had returned it.
+    fn protocol_error(message: &str) -> Option<Self::Error> {
+        let _ = message;
+        None
+    }
 }
 
 /// `Result` whose error type is the pipeline's [`PipelineTypes::Error`].

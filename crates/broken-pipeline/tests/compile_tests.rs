@@ -239,3 +239,129 @@ fn compiled_plans_clone_and_name_their_task_groups_after_the_stage() {
     assert_eq!(group.num_tasks(), 2);
     let _sink_groups = exec.sink().clone();
 }
+
+/// A source and a pipe whose implicit source is `implicit`, for topology tests.
+fn source(name: &str, traces: &support::TraceLog) -> broken_pipeline::SharedSourceOp<TestTypes> {
+    shared_source(ScriptedSource::new(name, vec![vec![]], Arc::clone(traces)))
+}
+
+fn pipe(
+    name: &str,
+    implicit: Option<&broken_pipeline::SharedSourceOp<TestTypes>>,
+    traces: &support::TraceLog,
+) -> broken_pipeline::SharedPipeOp<TestTypes> {
+    shared_pipe(ScriptedPipe::new(
+        name,
+        vec![vec![]],
+        vec![],
+        implicit.map(Arc::clone),
+        Arc::clone(traces),
+    ))
+}
+
+fn stage_sources(exec: &broken_pipeline::PipelineExec<TestTypes>) -> Vec<Vec<String>> {
+    exec.pipelinexes()
+        .iter()
+        .map(|stage| {
+            stage
+                .channels()
+                .iter()
+                .map(|channel| channel.source().name().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+// A pipe shared by two channels must hand its implicit source to a stage after every
+// stage that feeds it, and everything downstream of that implicit source moves too.
+#[test]
+fn compile_orders_stages_after_every_feeder_of_a_shared_pipe() {
+    let traces = trace_log();
+    let (sx, sy, sq, sr) = (
+        source("SX", &traces),
+        source("SY", &traces),
+        source("SQ", &traces),
+        source("SR", &traces),
+    );
+    let px = pipe("PX", Some(&sx), &traces);
+    let py = pipe("PY", Some(&sy), &traces);
+    let q = pipe("Q", Some(&sq), &traces);
+    let r = pipe("R", Some(&sr), &traces);
+    let sink = shared_sink(ScriptedSink::new("Sink", vec![vec![]], Arc::clone(&traces)));
+    let pipeline = Pipeline::<TestTypes>::new(
+        "SharedPipe",
+        vec![
+            // A: SrcA -> PX -> PY
+            PipelineChannel::new(
+                source("SrcA", &traces),
+                vec![Arc::clone(&px), Arc::clone(&py)],
+            ),
+            // B: SrcB -> Q -> R -> PX
+            PipelineChannel::new(
+                source("SrcB", &traces),
+                vec![Arc::clone(&q), Arc::clone(&r), Arc::clone(&px)],
+            ),
+        ],
+        sink,
+    );
+
+    let exec = compile(&pipeline, 1);
+
+    // PX is fed in stages 0 (A, B), 1 (SQ -> R -> PX) and 2 (SR -> PX), so SX runs in
+    // stage 3; PY is fed in stages 0 and 3, so SY runs in stage 4.
+    assert_eq!(
+        stage_sources(&exec),
+        vec![
+            vec!["SrcA".to_string(), "SrcB".to_string()],
+            vec!["SQ".to_string()],
+            vec!["SR".to_string()],
+            vec!["SX".to_string()],
+            vec!["SY".to_string()],
+        ]
+    );
+    let pipes_of = |stage: usize| -> Vec<String> {
+        exec.pipelinexes()[stage].channels()[0]
+            .pipes()
+            .iter()
+            .map(|pipe| pipe.name().to_string())
+            .collect()
+    };
+    assert_eq!(pipes_of(1), vec!["R", "PX"]);
+    assert_eq!(pipes_of(2), vec!["PX"]);
+    assert_eq!(pipes_of(3), vec!["PY"]);
+    assert!(pipes_of(4).is_empty());
+    for (stage_id, stage) in exec.pipelinexes().iter().enumerate() {
+        assert_eq!(stage.num_implicit_sources(), usize::from(stage_id > 0));
+    }
+}
+
+#[test]
+#[should_panic(expected = "would feed its own implicit source")]
+fn compile_rejects_a_pipe_twice_on_one_path() {
+    let traces = trace_log();
+    let implicit = source("Implicit", &traces);
+    let looped = pipe("Looped", Some(&implicit), &traces);
+    let sink = shared_sink(ScriptedSink::new("Sink", vec![vec![]], Arc::clone(&traces)));
+    let pipeline = Pipeline::<TestTypes>::new(
+        "Loop",
+        vec![PipelineChannel::new(
+            source("Source", &traces),
+            vec![Arc::clone(&looped), Arc::clone(&looped)],
+        )],
+        sink,
+    );
+    compile(&pipeline, 1);
+}
+
+#[test]
+#[should_panic(expected = "dop must be at least 1")]
+fn compile_rejects_zero_dop() {
+    let traces = trace_log();
+    let sink = shared_sink(ScriptedSink::new("Sink", vec![vec![]], Arc::clone(&traces)));
+    let pipeline = Pipeline::<TestTypes>::new(
+        "ZeroDop",
+        vec![PipelineChannel::new(source("Source", &traces), vec![])],
+        sink,
+    );
+    compile(&pipeline, 0);
+}

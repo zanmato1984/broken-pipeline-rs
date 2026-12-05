@@ -27,3 +27,28 @@ fn future_awaiter_resume_first() {
     awaiter.wait();
     assert!(awaiter.is_ready());
 }
+
+#[test]
+fn future_awaiter_rejects_arguments_it_could_never_satisfy() {
+    use broken_pipeline_schedule::ScheduleError;
+
+    let first: SharedResumer = Arc::new(CallbackResumer::default());
+    let second: SharedResumer = Arc::new(CallbackResumer::default());
+
+    // More readies than resumers: could never become ready.
+    assert_eq!(
+        FutureAwaiter::new(3, vec![Arc::clone(&first), Arc::clone(&second)]).err(),
+        Some(ScheduleError::InvalidReadyCount {
+            awaiter: "FutureAwaiter",
+            num_readies: 3,
+            num_resumers: 2,
+        })
+    );
+    // The same resumer twice: resuming it once would count twice.
+    assert_eq!(
+        FutureAwaiter::new(2, vec![Arc::clone(&first), Arc::clone(&first), second]).err(),
+        Some(ScheduleError::DuplicateResumer {
+            awaiter: "FutureAwaiter"
+        })
+    );
+}

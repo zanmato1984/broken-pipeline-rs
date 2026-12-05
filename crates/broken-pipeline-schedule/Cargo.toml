@@ -1,15 +1,29 @@
 [package]
 name = "broken-pipeline-schedule"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0"
-description = "Optional Arrow-bound schedule layer for Broken Pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ready-made schedulers for Broken Pipeline task groups"
 publish = false
 
 [lib]
 name = "broken_pipeline_schedule"
 path = "src/lib.rs"
 
+[features]
+default = ["arrow"]
+arrow = ["dep:arrow-schema", "broken-pipeline/arrow"]
+
 [dependencies]
-arrow-schema = "58"
-broken-pipeline = { path = "../broken-pipeline" }
+arrow-schema = { version = "58", optional = true }
+broken-pipeline = { path = "../broken-pipeline", default-features = false }
+
+[[test]]
+name = "scheduler_tests"
+required-features = ["arrow"]
+
+[[bench]]
+name = "step_overhead"
+harness = false

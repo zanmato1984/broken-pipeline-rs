@@ -35,6 +35,7 @@ fn task_context_and_status_helpers_match_cpp_contract() {
     assert_eq!(TaskStatus::Yield.label(), "YIELD");
     assert_eq!(TaskStatus::Finished.label(), "FINISHED");
     assert_eq!(TaskStatus::Cancelled.label(), "CANCELLED");
+    assert_eq!(TaskStatus::Finished.to_string(), "FINISHED");
 
     let blocked = TaskStatus::Blocked(Arc::new(NoopAwaiter));
     assert!(blocked.is_blocked());
@@ -62,4 +63,34 @@ fn task_group_preserves_task_and_continuation_metadata() {
         "Continuation"
     );
     assert_eq!(task_group.task().hint().kind, TaskHintType::Cpu);
+}
+
+#[test]
+fn clone_does_not_require_the_types_marker_to_be_clone() {
+    // `TestTypes` is a bare marker struct without `Clone`.
+    let ctx = test_context().with_input_id(7);
+    let cloned = ctx.clone();
+    assert_eq!(cloned.input_id(), Some(7));
+
+    let task = Task::<TestTypes>::new("T", |_, _| Ok(TaskStatus::Finished));
+    let group = TaskGroup::new("G", task, 2);
+    let cloned = group.clone();
+    assert_eq!(cloned.name(), "G");
+    assert_eq!(cloned.num_tasks(), 2);
+}
+
+#[test]
+fn op_output_debug_shows_variant_and_batch() {
+    use broken_pipeline::OpOutput;
+
+    assert_eq!(format!("{:?}", OpOutput::PipeEven(3)), "PipeEven(3)");
+    assert_eq!(
+        format!("{:?}", OpOutput::<u8>::Finished(None)),
+        "Finished(None)"
+    );
+    let resumer: SharedResumer = Arc::new(TestResumer::default());
+    assert_eq!(
+        format!("{:?}", OpOutput::<u8>::Blocked(resumer)),
+        "Blocked(..)"
+    );
 }

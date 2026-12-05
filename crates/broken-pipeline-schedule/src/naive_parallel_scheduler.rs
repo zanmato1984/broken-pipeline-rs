@@ -1,295 +1,174 @@
-use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+//! One OS thread per task instance; blocked tasks park their thread.
 
-use broken_pipeline::{
-    BpResult, Continuation, SharedAwaiter, SharedResumer, TaskContext, TaskGroup, TaskStatus,
-};
+use std::marker::PhantomData;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+use broken_pipeline::{BpResult, SharedAwaiter, SharedResumer, TaskContext, TaskGroup, TaskStatus};
 
 use crate::detail::{CallbackResumer, ConditionalAwaiter};
+use crate::group::{on_ready, GroupCore, Next, TaskGroupHandle, Unit, Wake};
+use crate::scheduler::Scheduler;
 use crate::traits::{ScheduleError, ScheduleTypes};
 
-pub struct TaskGroupHandle<T: ScheduleTypes>
-where
-    T::Error: Send + 'static,
-{
-    pub(crate) join_handle: Option<JoinHandle<BpResult<TaskStatus, T>>>,
-    pub(crate) statuses: Arc<Mutex<Vec<TaskStatus>>>,
-}
-
-impl<T: ScheduleTypes> TaskGroupHandle<T>
-where
-    T::Error: Send + 'static,
-{
-    pub fn statuses(&self) -> Vec<TaskStatus> {
-        self.statuses
-            .lock()
-            .expect("task group status mutex poisoned")
-            .clone()
-    }
-}
-
-#[derive(Clone)]
-pub struct NaiveParallelScheduler<T: ScheduleTypes>
-where
-    T::Error: Send + 'static,
-{
+/// Minimal reference scheduler: every task instance gets its own OS thread.
+///
+/// - `Continue` and `Yield` re-run the task immediately on the same thread.
+/// - `Blocked` parks the thread until the [`ConditionalAwaiter`] is ready or the group
+///   is cancelled.
+/// - The continuation runs on the thread of the last task instance to finish.
+///
+/// Simple and predictable, but it uses `num_tasks` threads per group and ignores
+/// [`broken_pipeline::TaskHint`]. Prefer [`crate::AsyncDualPoolScheduler`] for
+/// production use.
+pub struct NaiveParallelScheduler<T: ScheduleTypes> {
+    record_statuses: bool,
     _marker: PhantomData<fn() -> T>,
 }
 
-impl<T: ScheduleTypes> Default for NaiveParallelScheduler<T>
-where
-    T::Error: Send + 'static,
-{
-    fn default() -> Self {
+impl<T: ScheduleTypes> Clone for NaiveParallelScheduler<T> {
+    fn clone(&self) -> Self {
         Self {
+            record_statuses: self.record_statuses,
             _marker: PhantomData,
         }
     }
 }
 
-pub(crate) fn wait_handle<T: ScheduleTypes>(
-    mut handle: TaskGroupHandle<T>,
-) -> BpResult<TaskStatus, T>
-where
-    T::Error: Send + 'static,
-{
-    handle
-        .join_handle
-        .take()
-        .expect("task group handle already awaited")
-        .join()
-        .unwrap_or_else(|_| {
-            Err(T::from_schedule_error(
-                ScheduleError::TaskGroupThreadPanicked,
-            ))
-        })
+impl<T: ScheduleTypes> Default for NaiveParallelScheduler<T> {
+    fn default() -> Self {
+        Self {
+            record_statuses: false,
+            _marker: PhantomData,
+        }
+    }
 }
 
-impl<T: ScheduleTypes> NaiveParallelScheduler<T>
-where
-    T::Error: Send + 'static,
-{
-    pub fn make_task_context(&self, context: T::Context) -> TaskContext<T> {
+impl<T: ScheduleTypes> NaiveParallelScheduler<T> {
+    /// Records every status returned by every task step, exposed through
+    /// [`TaskGroupHandle::statuses`]. Intended for tests and debugging.
+    pub fn with_status_log(mut self) -> Self {
+        self.record_statuses = true;
+        self
+    }
+}
+
+impl<T: ScheduleTypes> Scheduler<T> for NaiveParallelScheduler<T> {
+    fn make_task_context(&self, context: T::Context) -> TaskContext<T> {
         TaskContext::new(
             context,
             Arc::new(|| Ok(Arc::new(CallbackResumer::default()) as SharedResumer)),
             Arc::new(|resumers| {
                 ConditionalAwaiter::new(1, resumers)
-                    .map(|awaiter| awaiter as Arc<dyn broken_pipeline::Awaiter>)
+                    .map(|awaiter| awaiter as SharedAwaiter)
                     .map_err(T::from_schedule_error)
             }),
         )
     }
 
-    pub fn schedule_task_group(
+    fn schedule_task_group(
         &self,
         group: TaskGroup<T>,
         task_ctx: TaskContext<T>,
     ) -> TaskGroupHandle<T> {
-        let statuses = Arc::new(Mutex::new(Vec::new()));
-        let statuses_clone = Arc::clone(&statuses);
-        let join_handle = thread::spawn(move || {
-            run_task_group(
-                group,
-                task_ctx,
-                Arc::new(wait_conditional_ready::<T>),
-                statuses_clone,
-            )
-        });
-        TaskGroupHandle {
-            join_handle: Some(join_handle),
-            statuses,
+        let core = GroupCore::new(group, task_ctx, self.record_statuses);
+        let handle = core.handle();
+        let units: Vec<Unit> = match core.start() {
+            Next::Pending => (0..core.num_tasks()).map(Unit::Task).collect(),
+            Next::RunContinuation => vec![Unit::Continuation],
+            Next::Done => Vec::new(),
+        };
+        for unit in units {
+            let name = match unit {
+                Unit::Task(task_id) => format!("bp-naive-{task_id}"),
+                Unit::Continuation => "bp-naive-cont".to_string(),
+            };
+            let core_for_thread = Arc::clone(&core);
+            let spawned = thread::Builder::new()
+                .name(name)
+                .spawn(move || run_unit_blocking(&core_for_thread, unit));
+            if let Err(error) = spawned {
+                core.fail(ScheduleError::ThreadSpawnFailed {
+                    reason: error.to_string(),
+                });
+                break;
+            }
         }
-    }
-
-    pub fn wait_task_group(&self, handle: TaskGroupHandle<T>) -> BpResult<TaskStatus, T> {
-        wait_handle(handle)
+        handle
     }
 }
 
-pub(crate) type AwaiterReadyFnFor<T> =
-    Arc<dyn Fn(&SharedAwaiter) -> BpResult<bool, T> + Send + Sync + 'static>;
-
-pub(crate) fn run_task_group<T: ScheduleTypes>(
-    group: TaskGroup<T>,
-    task_ctx: TaskContext<T>,
-    awaiter_ready: AwaiterReadyFnFor<T>,
-    statuses: Arc<Mutex<Vec<TaskStatus>>>,
-) -> BpResult<TaskStatus, T>
-where
-    T::Error: Send + 'static,
-{
-    let task = group.task().clone();
-    let mut blocked = vec![None; group.num_tasks()];
-    let mut complete = vec![false; group.num_tasks()];
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let mut saw_cancelled = false;
-
+/// Drives `unit` to completion on the current thread, then (if this was the last task)
+/// the continuation.
+fn run_unit_blocking<T: ScheduleTypes>(core: &Arc<GroupCore<T>>, mut unit: Unit) {
     loop {
-        if complete.iter().all(|done| *done) {
-            break;
-        }
-
-        let mut progressed = false;
-        for task_id in 0..group.num_tasks() {
-            if complete[task_id] {
-                continue;
-            }
-
-            if cancelled.load(Ordering::SeqCst) {
-                complete[task_id] = true;
-                saw_cancelled = true;
-                progressed = true;
-                continue;
-            }
-
-            if let Some(awaiter) = blocked[task_id].as_ref() {
-                if !(awaiter_ready)(awaiter)? {
-                    continue;
-                }
-                blocked[task_id] = None;
-            }
-
-            match task.run(&task_ctx, task_id) {
-                Ok(status) => {
-                    statuses
-                        .lock()
-                        .expect("task group status mutex poisoned")
-                        .push(status.clone());
-                    progressed = true;
-                    match status {
-                        TaskStatus::Continue | TaskStatus::Yield => {}
-                        TaskStatus::Blocked(awaiter) => {
-                            blocked[task_id] = Some(awaiter);
-                        }
-                        TaskStatus::Finished => {
-                            complete[task_id] = true;
-                        }
-                        TaskStatus::Cancelled => {
-                            complete[task_id] = true;
-                            saw_cancelled = true;
-                        }
+        let result = loop {
+            match core.run_unit(unit) {
+                Ok(TaskStatus::Continue) | Ok(TaskStatus::Yield) => {}
+                Ok(TaskStatus::Blocked(awaiter)) => {
+                    if let Err(error) = park_thread(core, unit, awaiter) {
+                        break Err(error);
                     }
                 }
-                Err(error) => {
-                    cancelled.store(true, Ordering::SeqCst);
-                    return Err(error);
-                }
+                terminal => break terminal,
             }
-        }
-
-        if !progressed {
-            thread::sleep(Duration::from_millis(1));
-        } else {
-            thread::yield_now();
-        }
-    }
-
-    if saw_cancelled {
-        return Ok(TaskStatus::Cancelled);
-    }
-
-    if let Some(continuation) = group.continuation().cloned() {
-        run_continuation(continuation, task_ctx, awaiter_ready, statuses)
-    } else {
-        Ok(TaskStatus::Finished)
-    }
-}
-
-fn run_continuation<T: ScheduleTypes>(
-    continuation: Continuation<T>,
-    task_ctx: TaskContext<T>,
-    awaiter_ready: AwaiterReadyFnFor<T>,
-    statuses: Arc<Mutex<Vec<TaskStatus>>>,
-) -> BpResult<TaskStatus, T>
-where
-    T::Error: Send + 'static,
-{
-    let mut blocked = None;
-
-    loop {
-        if let Some(awaiter) = blocked.as_ref() {
-            if !(awaiter_ready)(awaiter)? {
-                thread::sleep(Duration::from_millis(1));
-                continue;
-            }
-            blocked = None;
-        }
-
-        match continuation.run(&task_ctx) {
-            Ok(status) => {
-                statuses
-                    .lock()
-                    .expect("task group status mutex poisoned")
-                    .push(status.clone());
-                match status {
-                    TaskStatus::Continue | TaskStatus::Yield => {
-                        thread::yield_now();
-                    }
-                    TaskStatus::Blocked(awaiter) => {
-                        blocked = Some(awaiter);
-                    }
-                    TaskStatus::Finished => return Ok(TaskStatus::Finished),
-                    TaskStatus::Cancelled => return Ok(TaskStatus::Cancelled),
-                }
-            }
-            Err(error) => return Err(error),
+        };
+        match core.unit_done(unit, result) {
+            Next::RunContinuation => unit = Unit::Continuation,
+            Next::Pending | Next::Done => return,
         }
     }
 }
 
-pub(crate) fn wait_conditional_ready<T: ScheduleTypes>(awaiter: &SharedAwaiter) -> BpResult<bool, T>
-where
-    T::Error: Send + 'static,
-{
-    awaiter
-        .as_any()
-        .downcast_ref::<ConditionalAwaiter>()
-        .map(|awaiter| awaiter.is_ready())
-        .ok_or_else(|| unexpected_awaiter::<T>("ConditionalAwaiter"))
+/// Blocks the current thread until `awaiter` is ready or the group is cancelled.
+fn park_thread<T: ScheduleTypes>(
+    core: &Arc<GroupCore<T>>,
+    unit: Unit,
+    awaiter: SharedAwaiter,
+) -> BpResult<(), T> {
+    let signal = Arc::new(Signal::default());
+    let wake: Wake = {
+        let signal = Arc::clone(&signal);
+        Box::new(move || signal.set())
+    };
+    if core.park(unit, Arc::clone(&awaiter), wake).is_err() {
+        // Already cancelled: the next step reports it.
+        return Ok(());
+    }
+    if let Err(error) = on_ready::<ConditionalAwaiter, T>(&awaiter, core.ready_callback(unit)) {
+        if core.unpark(unit).is_some() {
+            return Err(error);
+        }
+    }
+    signal.wait();
+    Ok(())
 }
 
-pub(crate) fn wait_future_ready<T: ScheduleTypes>(awaiter: &SharedAwaiter) -> BpResult<bool, T>
-where
-    T::Error: Send + 'static,
-{
-    awaiter
-        .as_any()
-        .downcast_ref::<crate::detail::FutureAwaiter>()
-        .map(|awaiter| awaiter.is_ready())
-        .ok_or_else(|| unexpected_awaiter::<T>("FutureAwaiter"))
+/// One-shot flag a thread can sleep on.
+#[derive(Default)]
+struct Signal {
+    set: Mutex<bool>,
+    changed: Condvar,
 }
 
-pub(crate) fn wait_coro_ready<T: ScheduleTypes>(awaiter: &SharedAwaiter) -> BpResult<bool, T>
-where
-    T::Error: Send + 'static,
-{
-    awaiter
-        .as_any()
-        .downcast_ref::<crate::detail::CoroAwaiter>()
-        .map(|awaiter| awaiter.is_ready())
-        .ok_or_else(|| unexpected_awaiter::<T>("CoroAwaiter"))
+impl Signal {
+    fn set(&self) {
+        *self.set.lock().expect("signal mutex poisoned") = true;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut set = self.set.lock().expect("signal mutex poisoned");
+        while !*set {
+            set = self.changed.wait(set).expect("signal mutex poisoned");
+        }
+    }
 }
 
-pub(crate) fn wait_single_thread_ready<T: ScheduleTypes>(
-    awaiter: &SharedAwaiter,
-) -> BpResult<bool, T>
-where
-    T::Error: Send + 'static,
-{
-    awaiter
-        .as_any()
-        .downcast_ref::<crate::detail::SingleThreadAwaiter>()
-        .map(|awaiter| awaiter.is_ready())
-        .ok_or_else(|| unexpected_awaiter::<T>("SingleThreadAwaiter"))
-}
-
-fn unexpected_awaiter<T: ScheduleTypes>(expected: &'static str) -> T::Error
-where
-    T::Error: Send + 'static,
-{
-    T::from_schedule_error(ScheduleError::UnexpectedAwaiterType { expected })
+impl<T: ScheduleTypes> std::fmt::Debug for NaiveParallelScheduler<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NaiveParallelScheduler")
+            .field("record_statuses", &self.record_statuses)
+            .finish()
+    }
 }

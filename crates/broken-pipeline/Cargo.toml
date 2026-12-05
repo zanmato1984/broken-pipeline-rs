@@ -1,8 +1,10 @@
 [package]
 name = "broken-pipeline"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Rust core implementation for Broken Pipeline"
 publish = false
 
@@ -10,6 +12,19 @@ publish = false
 name = "broken_pipeline"
 path = "src/lib.rs"
 
+[features]
+default = ["arrow"]
+# Apache Arrow `RecordBatch` binding under `broken_pipeline::traits::arrow`.
+arrow = ["dep:arrow-array", "dep:arrow-schema"]
+
 [dependencies]
-arrow-array = "58"
-arrow-schema = "58"
+arrow-array = { version = "58", optional = true }
+arrow-schema = { version = "58", optional = true }
+
+[[test]]
+name = "arrow_traits_tests"
+required-features = ["arrow"]
+
+[[bench]]
+name = "lane_scaling"
+harness = false

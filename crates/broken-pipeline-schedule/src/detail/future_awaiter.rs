@@ -1,85 +1,11 @@
-use std::any::Any;
-use std::sync::{Arc, Condvar, Mutex};
+//! The `future_awaiter` primitive.
 
-use broken_pipeline::{Awaiter, SharedResumer};
-
+use super::ready_counter::define_awaiter;
 use super::CallbackResumer;
-use crate::traits::ScheduleError;
 
-pub struct FutureAwaiter {
-    num_readies: usize,
-    resumers: Vec<SharedResumer>,
-    state: Mutex<usize>,
-    ready: Condvar,
-}
-
-impl FutureAwaiter {
-    pub fn new(
-        num_readies: usize,
-        resumers: Vec<SharedResumer>,
-    ) -> Result<Arc<Self>, ScheduleError> {
-        if resumers.is_empty() {
-            return Err(ScheduleError::EmptyResumers {
-                awaiter: "FutureAwaiter",
-            });
-        }
-        if num_readies == 0 {
-            return Err(ScheduleError::InvalidReadyCount {
-                awaiter: "FutureAwaiter",
-                num_readies,
-            });
-        }
-
-        let awaiter = Arc::new(Self {
-            num_readies,
-            resumers,
-            state: Mutex::new(0),
-            ready: Condvar::new(),
-        });
-
-        for resumer in &awaiter.resumers {
-            let callback_resumer = resumer.as_any().downcast_ref::<CallbackResumer>().ok_or(
-                ScheduleError::UnexpectedResumerType {
-                    awaiter: "FutureAwaiter",
-                    expected: "CallbackResumer",
-                },
-            )?;
-            let awaiter_clone = Arc::clone(&awaiter);
-            callback_resumer.add_callback(move || awaiter_clone.notify_ready());
-        }
-
-        Ok(awaiter)
-    }
-
-    pub fn wait(&self) {
-        let mut ready_count = self.state.lock().expect("future awaiter mutex poisoned");
-        while *ready_count < self.num_readies {
-            ready_count = self
-                .ready
-                .wait(ready_count)
-                .expect("future awaiter mutex poisoned");
-        }
-    }
-
-    pub fn is_ready(&self) -> bool {
-        *self.state.lock().expect("future awaiter mutex poisoned") >= self.num_readies
-    }
-
-    pub fn resumers(&self) -> &[SharedResumer] {
-        &self.resumers
-    }
-
-    fn notify_ready(&self) {
-        let mut ready_count = self.state.lock().expect("future awaiter mutex poisoned");
-        *ready_count += 1;
-        if *ready_count >= self.num_readies {
-            self.ready.notify_all();
-        }
-    }
-}
-
-impl Awaiter for FutureAwaiter {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
+define_awaiter!(
+    /// Awaiter for event-driven schedulers: [`FutureAwaiter::on_ready`] registers a
+    /// continuation that re-submits the blocked task once enough resumers resumed.
+    FutureAwaiter,
+    CallbackResumer
+);

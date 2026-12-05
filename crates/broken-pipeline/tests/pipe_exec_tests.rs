@@ -32,7 +32,7 @@ fn empty_source_finishes_without_calling_sink() {
         sink,
     );
 
-    let exec = compile(&pipeline, 1);
+    let exec = compile(&pipeline, 1).expect("valid pipeline");
     let runtime = exec.pipelinexes()[0].pipe_exec();
     let status = runtime.step(&test_context(), 0).unwrap();
 
@@ -75,7 +75,7 @@ fn one_pass_with_pipe_matches_source_pipe_sink_flow() {
         vec![PipelineChannel::new(source, vec![pipe])],
         sink,
     );
-    let runtime = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let ctx = test_context();
 
     assert!(runtime.step(&ctx, 0).unwrap().is_continue());
@@ -123,7 +123,7 @@ fn pipe_needs_more_reenters_source_not_pipe() {
         vec![PipelineChannel::new(source, vec![pipe])],
         sink,
     );
-    let runtime = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let ctx = test_context();
 
     assert!(runtime.step(&ctx, 0).unwrap().is_continue());
@@ -174,7 +174,7 @@ fn pipe_has_more_reenters_pipe_before_source() {
         vec![PipelineChannel::new(source, vec![pipe])],
         sink,
     );
-    let runtime = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let ctx = test_context();
 
     assert!(runtime.step(&ctx, 0).unwrap().is_continue());
@@ -224,7 +224,7 @@ fn pipe_yield_handshake_maps_to_task_yield_then_continue() {
         vec![PipelineChannel::new(source, vec![pipe])],
         sink,
     );
-    let runtime = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let ctx = test_context();
 
     assert!(runtime.step(&ctx, 0).unwrap().is_yield());
@@ -290,7 +290,7 @@ fn yielded_channel_resumes_before_an_earlier_ready_channel() {
         ],
         sink,
     );
-    let runtime = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let resumer: SharedResumer = Arc::new(TestResumer::default());
     let ctx = TaskContext::new(
         0,
@@ -349,7 +349,7 @@ fn pipe_blocked_reenters_with_null_input_after_resume() {
         vec![PipelineChannel::new(source, vec![pipe])],
         sink,
     );
-    let runtime = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let ctx = test_context();
 
     let blocked = runtime.step(&ctx, 0).unwrap();
@@ -395,7 +395,7 @@ fn sink_backpressure_reenters_with_null_input_after_resume() {
         vec![PipelineChannel::new(source, vec![])],
         sink,
     );
-    let runtime = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let ctx = test_context();
 
     let blocked = runtime.step(&ctx, 0).unwrap();
@@ -447,7 +447,7 @@ fn drain_can_emit_tail_output_after_source_finishes() {
         vec![PipelineChannel::new(source, vec![pipe])],
         sink,
     );
-    let runtime = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let ctx = test_context();
 
     assert!(runtime.step(&ctx, 0).unwrap().is_continue());
@@ -489,7 +489,7 @@ fn all_blocked_channels_aggregate_resumers_into_task_blocked() {
         ],
         sink,
     );
-    let runtime = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let blocked = runtime.step(&test_context(), 0).unwrap();
 
     assert!(blocked.is_blocked());
@@ -521,7 +521,7 @@ fn error_cancels_subsequent_calls() {
     ));
     let pipeline =
         Pipeline::<TestTypes>::new("Error", vec![PipelineChannel::new(source, vec![])], sink);
-    let runtime = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let ctx = test_context();
 
     let err = runtime.step(&ctx, 0).unwrap_err();
@@ -646,7 +646,7 @@ fn explicit_channel_input_id_reaches_pipe_drain_and_sink() {
         ],
         sink,
     );
-    let runtime = compile(&pipeline, 1).pipelinexes()[0].pipe_exec();
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
     let ctx = test_context();
 
     assert!(runtime.step(&ctx, 0).unwrap().is_continue());
@@ -659,5 +659,78 @@ fn explicit_channel_input_id_reaches_pipe_drain_and_sink() {
             "Pipe7::Drain input_id=Some(7)".to_string(),
             "Pipe9::Drain input_id=Some(9)".to_string(),
         ]
+    );
+}
+
+/// The query context and input id of each call.
+type ContextLog = Arc<Mutex<Vec<(usize, Option<usize>)>>>;
+
+/// Records the query context and input id each call sees.
+struct ContextRecordingSink {
+    log: ContextLog,
+}
+
+impl SinkOperator<TestTypes> for ContextRecordingSink {
+    fn name(&self) -> &str {
+        "ContextRecordingSink"
+    }
+
+    fn sink(
+        &self,
+        ctx: &TaskContext<TestTypes>,
+        _thread_id: ThreadId,
+        input: Option<i32>,
+    ) -> Result<OpOutput<i32>, String> {
+        if input.is_some() {
+            self.log
+                .lock()
+                .expect("context log mutex poisoned")
+                .push((*ctx.context(), ctx.input_id()));
+        }
+        Ok(OpOutput::PipeSinkNeedsMore)
+    }
+}
+
+// PipeExec keeps each lane's context tagged with the input id between steps; a step
+// with another context must still show operators that context.
+#[test]
+fn every_step_passes_its_own_context_to_operators() {
+    let source = shared_source(ScriptedSource::new(
+        "Source",
+        vec![vec![
+            Step::output(ScriptOutput::SourcePipeHasMore(1)),
+            Step::output(ScriptOutput::SourcePipeHasMore(2)),
+            Step::output(ScriptOutput::SourcePipeHasMore(3)),
+            Step::output(ScriptOutput::Finished(None)),
+        ]],
+        trace_log(),
+    ));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = shared_sink(ContextRecordingSink {
+        log: Arc::clone(&log),
+    });
+    let pipeline = Pipeline::<TestTypes>::new(
+        "Contexts",
+        vec![PipelineChannel::with_input_id(5, source, vec![])],
+        sink,
+    );
+    let runtime = compile(&pipeline, 1).expect("valid pipeline").pipelinexes()[0].pipe_exec();
+    let context = |value: usize| {
+        let base = test_context();
+        TaskContext::new(
+            value,
+            Arc::new(move || base.make_resumer()),
+            Arc::new(|_| Err("no awaiter".to_string())),
+        )
+    };
+    let first = context(1);
+
+    assert!(runtime.step(&first, 0).unwrap().is_continue());
+    assert!(runtime.step(&first.clone(), 0).unwrap().is_continue());
+    assert!(runtime.step(&context(2), 0).unwrap().is_continue());
+    assert!(runtime.step(&context(3), 0).unwrap().is_finished());
+    assert_eq!(
+        *log.lock().expect("context log mutex poisoned"),
+        vec![(1, Some(5)), (1, Some(5)), (2, Some(5))]
     );
 }

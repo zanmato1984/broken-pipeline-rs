@@ -3,4 +3,12 @@ members = [
   "crates/broken-pipeline",
   "crates/broken-pipeline-schedule",
 ]
-resolver = "2"
+# MSRV-aware: prefer dependency versions that support our rust-version (1.85).
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/zanmato1984/broken-pipeline-rs"

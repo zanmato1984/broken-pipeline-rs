@@ -987,6 +987,146 @@ fn channels_blocked_on_one_shared_resumer() {
     }
 }
 
+// Two channels share a pipe, on every scheduler: on each of four lanes both channels
+// feed the pipe while the sink applies backpressure, and the pipe is drained once.
+#[test]
+fn a_pipe_shared_by_two_channels_runs_on_every_scheduler() {
+    const DOP: usize = 4;
+    const N: i64 = 50;
+
+    /// Emits 1..=N on every lane.
+    struct Rows(Mutex<Vec<i64>>);
+    impl SourceOperator<Types> for Rows {
+        fn name(&self) -> &str {
+            "Rows"
+        }
+        fn source(&self, _: &TaskContext<Types>, lane: ThreadId) -> Result<OpOutput<i64>> {
+            let mut next = self.0.lock().unwrap();
+            next[lane] += 1;
+            Ok(if next[lane] <= N {
+                OpOutput::SourcePipeHasMore(next[lane])
+            } else {
+                OpOutput::Finished(None)
+            })
+        }
+    }
+
+    /// Emits every batch twice; its drain emits 100. Counts breaches of its contract.
+    struct Twice {
+        lanes: Mutex<Vec<(Option<i64>, u32)>>,
+        violations: AtomicUsize,
+    }
+    impl PipeOperator<Types> for Twice {
+        fn name(&self) -> &str {
+            "Twice"
+        }
+        fn pipe(
+            &self,
+            _: &TaskContext<Types>,
+            lane: ThreadId,
+            input: Option<i64>,
+        ) -> Result<OpOutput<i64>> {
+            let (pending, drains) = &mut self.lanes.lock().unwrap()[lane];
+            Ok(match input {
+                Some(batch) => {
+                    if pending.is_some() || *drains > 0 {
+                        self.violations.fetch_add(1, Ordering::SeqCst);
+                    }
+                    *pending = Some(batch);
+                    OpOutput::SourcePipeHasMore(batch)
+                }
+                None => pending
+                    .take()
+                    .map_or(OpOutput::PipeSinkNeedsMore, OpOutput::PipeEven),
+            })
+        }
+        fn has_drain(&self) -> bool {
+            true
+        }
+        fn drain(&self, _: &TaskContext<Types>, lane: ThreadId) -> Result<OpOutput<i64>> {
+            let (_, drains) = &mut self.lanes.lock().unwrap()[lane];
+            *drains += 1;
+            if *drains > 1 {
+                self.violations.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(OpOutput::Finished(Some(100)))
+        }
+    }
+
+    /// Sums batches; blocks after every seventh batch of a lane until a helper thread
+    /// resumes it.
+    struct BackpressureSum {
+        batches: Mutex<Vec<usize>>,
+        total: AtomicI64,
+    }
+    impl SinkOperator<Types> for BackpressureSum {
+        fn name(&self) -> &str {
+            "BackpressureSum"
+        }
+        fn sink(
+            &self,
+            ctx: &TaskContext<Types>,
+            lane: ThreadId,
+            input: Option<i64>,
+        ) -> Result<OpOutput<i64>> {
+            let Some(batch) = input else {
+                return Ok(OpOutput::PipeSinkNeedsMore);
+            };
+            self.total.fetch_add(batch, Ordering::SeqCst);
+            let mut batches = self.batches.lock().unwrap();
+            batches[lane] += 1;
+            if batches[lane] % 7 == 0 {
+                let resumer = ctx.make_resumer()?;
+                let waker = Arc::clone(&resumer);
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_micros(200));
+                    waker.resume();
+                });
+                return Ok(OpOutput::Blocked(resumer));
+            }
+            Ok(OpOutput::PipeSinkNeedsMore)
+        }
+    }
+
+    for (name, scheduler) in all_schedulers() {
+        let twice = Arc::new(Twice {
+            lanes: Mutex::new(vec![(None, 0); DOP]),
+            violations: AtomicUsize::new(0),
+        });
+        let sink = Arc::new(BackpressureSum {
+            batches: Mutex::new(vec![0; DOP]),
+            total: AtomicI64::new(0),
+        });
+        let pipeline = Pipeline::<Types>::new(
+            "SharedPipe",
+            vec![
+                PipelineChannel::new(
+                    Arc::new(Rows(Mutex::new(vec![0; DOP]))),
+                    vec![twice.clone()],
+                ),
+                PipelineChannel::new(
+                    Arc::new(Rows(Mutex::new(vec![0; DOP]))),
+                    vec![twice.clone()],
+                ),
+            ],
+            sink.clone(),
+        );
+        let exec = compile(&pipeline, DOP).expect("valid pipeline");
+        assert_eq!(exec.pipelinexes().len(), 1, "{name}");
+        let group = exec.pipelinexes()[0].pipe_exec().task_group();
+        let status = with_timeout(name, move || scheduler.run(group));
+        assert!(status.unwrap().is_finished(), "{name}");
+        assert_eq!(twice.violations.load(Ordering::SeqCst), 0, "{name}");
+        // Per lane: both channels' rows, each emitted twice, plus one drain.
+        let per_lane = 2 * 2 * (N * (N + 1) / 2) + 100;
+        assert_eq!(
+            sink.total.load(Ordering::SeqCst),
+            DOP as i64 * per_lane,
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn dropping_a_handle_cancels_and_frees_its_group() {
     for (name, scheduler) in all_schedulers() {

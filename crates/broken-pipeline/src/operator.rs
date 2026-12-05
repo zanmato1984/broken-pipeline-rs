@@ -181,7 +181,9 @@ pub trait PipeOperator<T: PipelineTypes>: Send + Sync {
     }
 
     /// Flushes tail output that can only be produced at end of stream. Only called
-    /// when [`Self::has_drain`] is `true`, after the channel's source finished.
+    /// when [`Self::has_drain`] is `true`, once per lane, after every upstream input
+    /// of the pipe on that lane is exhausted (for a pipe shared by several channels,
+    /// after all of them).
     fn drain(
         &self,
         _ctx: &TaskContext<T>,

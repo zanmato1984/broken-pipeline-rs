@@ -17,7 +17,13 @@ It keeps the same layering as the C++ tree:
     role of the C++ `Traits`)
   - pipeline compilation with implicit-source stage splitting; stages are ordered by
     dependency, so an implicit source runs only after its pipe has seen all of its input
-    (also when several channels share the pipe)
+    (also when several channels share the pipe). `compile` returns a `CompileError`
+    for a pipeline it cannot run: `dop` 0, one source feeding two channels, a pipe
+    listed twice in one channel, or channels that share a pipe but not every pipe
+    after it
+  - pipes shared by several channels keep their per-lane contract: on each lane, a
+    channel waits while another has output pending in a shared pipe, and the pipe is
+    drained once, after all of its inputs are exhausted
   - operators that break the output protocol panic, or fail the plan with an error if
     the binding defines `PipelineTypes::protocol_error` (the Arrow binding does); an
     operator panic cancels the plan

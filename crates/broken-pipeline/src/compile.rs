@@ -1,5 +1,6 @@
 //! Pipeline compilation: splitting a pipeline into stages at implicit sources.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -27,11 +28,16 @@ use crate::types::PipelineTypes;
 /// rooted at an implicit source reports the input id of the channel it was derived
 /// from (the first channel that lists the pipe).
 ///
+/// Channels may share a pipe operator (the same `Arc`) if they also share every pipe
+/// after it: the pipe then has a single downstream path, and the runtime can keep its
+/// per-lane contract (see [`crate::PipeExec`]).
+///
 /// # Errors
 ///
 /// Returns a [`CompileError`] if `dop` is 0, if the same source operator (the same
-/// `Arc`) feeds more than one channel (every channel needs its own source), or if a
-/// pipe appears twice on one path, so that it would feed its own implicit source.
+/// `Arc`) feeds more than one channel (every channel needs its own source), if a pipe
+/// appears twice in one channel, or if channels that share a pipe list different pipes
+/// after it.
 pub fn compile<T: PipelineTypes>(
     pipeline: &Pipeline<T>,
     dop: usize,
@@ -46,12 +52,40 @@ pub fn compile<T: PipelineTypes>(
     // Each gets an explicit input id, so that derived channels can inherit it.
     let mut channels = Vec::<CompiledChannel<T>>::new();
     let mut sources = HashSet::<usize>::new();
+    // Every pipe seen so far: the first channel listing it, and the pipes after it there.
+    let mut tails = HashMap::<usize, (usize, Vec<usize>)>::new();
     for (index, channel) in pipeline.channels().iter().enumerate() {
         if !sources.insert(arc_id(channel.source())) {
             return Err(CompileError::SharedSource {
                 pipeline: pipeline.name().to_string(),
                 source: channel.source().name().to_string(),
             });
+        }
+        let pipes = channel.pipes();
+        for (position, pipe) in pipes.iter().enumerate() {
+            let tail = pipes[position + 1..].iter().map(arc_id).collect::<Vec<_>>();
+            match tails.entry(arc_id(pipe)) {
+                Entry::Vacant(entry) => {
+                    entry.insert((index, tail));
+                }
+                Entry::Occupied(entry) => {
+                    let (first_channel, first_tail) = entry.get();
+                    if *first_channel == index {
+                        return Err(CompileError::PipeRepeated {
+                            pipeline: pipeline.name().to_string(),
+                            pipe: pipe.name().to_string(),
+                            channel: index,
+                        });
+                    }
+                    if *first_tail != tail {
+                        return Err(CompileError::SharedPipeDiverges {
+                            pipeline: pipeline.name().to_string(),
+                            pipe: pipe.name().to_string(),
+                            channels: (*first_channel, index),
+                        });
+                    }
+                }
+            }
         }
         channels.push(CompiledChannel {
             channel: PipelineChannel::with_input_id(
@@ -106,7 +140,8 @@ pub fn compile<T: PipelineTypes>(
 
     // Stage of a channel: 0 for the pipeline's own, else one past its latest feeder
     // (the longest path). Relaxation reaches the fixed point within one round per
-    // channel unless the feeding relation has a cycle.
+    // channel unless the feeding relation has a cycle, which the checks above rule out:
+    // every pipe has one tail, so a pipe never follows itself.
     let mut stages = vec![0usize; channels.len()];
     let mut rounds = 0;
     loop {
@@ -123,11 +158,11 @@ pub fn compile<T: PipelineTypes>(
             break;
         }
         rounds += 1;
-        if rounds > channels.len() {
-            return Err(CompileError::PipeOnItsOwnPath {
-                pipeline: pipeline.name().to_string(),
-            });
-        }
+        assert!(
+            rounds <= channels.len(),
+            "pipeline '{}': the implicit sources form a cycle",
+            pipeline.name()
+        );
     }
 
     let mut pipelinexe_infos =
@@ -181,10 +216,24 @@ pub enum CompileError {
         /// Name of the shared source.
         source: String,
     },
-    /// A pipe appears twice on one path, so it would feed its own implicit source.
-    PipeOnItsOwnPath {
+    /// A pipe appears twice in one channel.
+    PipeRepeated {
         /// Name of the rejected pipeline.
         pipeline: String,
+        /// Name of the repeated pipe.
+        pipe: String,
+        /// Index of the channel in the pipeline.
+        channel: usize,
+    },
+    /// Two channels share a pipe but list different pipes after it. Channels that share
+    /// a pipe must share every pipe after it.
+    SharedPipeDiverges {
+        /// Name of the rejected pipeline.
+        pipeline: String,
+        /// Name of the shared pipe.
+        pipe: String,
+        /// Indices of the two channels in the pipeline.
+        channels: (usize, usize),
     },
 }
 
@@ -199,10 +248,23 @@ impl fmt::Display for CompileError {
                 "pipeline '{pipeline}': source '{source}' feeds more than one channel; \
                  every channel needs its own source"
             ),
-            CompileError::PipeOnItsOwnPath { pipeline } => write!(
+            CompileError::PipeRepeated {
+                pipeline,
+                pipe,
+                channel,
+            } => write!(
                 f,
-                "pipeline '{pipeline}': a pipe appears twice on one path and would feed \
-                 its own implicit source"
+                "pipeline '{pipeline}': pipe '{pipe}' appears twice in channel {channel}"
+            ),
+            CompileError::SharedPipeDiverges {
+                pipeline,
+                pipe,
+                channels: (first, second),
+            } => write!(
+                f,
+                "pipeline '{pipeline}': pipe '{pipe}' is followed by different pipes in \
+                 channel {first} and channel {second}; channels that share a pipe must \
+                 share every pipe after it"
             ),
         }
     }
@@ -218,6 +280,6 @@ struct CompiledChannel<T: PipelineTypes> {
     feeders: Vec<usize>,
 }
 
-fn arc_id<T: ?Sized>(value: &Arc<T>) -> usize {
+pub(crate) fn arc_id<T: ?Sized>(value: &Arc<T>) -> usize {
     Arc::as_ptr(value) as *const () as usize
 }

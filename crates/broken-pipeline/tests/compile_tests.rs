@@ -334,10 +334,15 @@ fn compile_orders_stages_after_every_feeder_of_a_shared_pipe() {
                 source("SrcA", &traces),
                 vec![Arc::clone(&px), Arc::clone(&py)],
             ),
-            // B: SrcB -> Q -> R -> PX
+            // B: SrcB -> Q -> R -> PX -> PY (sharing PX means sharing what follows it)
             PipelineChannel::new(
                 source("SrcB", &traces),
-                vec![Arc::clone(&q), Arc::clone(&r), Arc::clone(&px)],
+                vec![
+                    Arc::clone(&q),
+                    Arc::clone(&r),
+                    Arc::clone(&px),
+                    Arc::clone(&py),
+                ],
             ),
         ],
         sink,
@@ -345,8 +350,8 @@ fn compile_orders_stages_after_every_feeder_of_a_shared_pipe() {
 
     let exec = compile(&pipeline, 1).expect("valid pipeline");
 
-    // PX is fed in stages 0 (A, B), 1 (SQ -> R -> PX) and 2 (SR -> PX), so SX runs in
-    // stage 3; PY is fed in stages 0 and 3, so SY runs in stage 4.
+    // PX is fed in stages 0 (A, B), 1 (SQ -> R -> PX -> PY) and 2 (SR -> PX -> PY), so
+    // SX runs in stage 3; PY is fed in stages 0 to 3, so SY runs in stage 4.
     assert_eq!(
         stage_sources(&exec),
         vec![
@@ -364,8 +369,8 @@ fn compile_orders_stages_after_every_feeder_of_a_shared_pipe() {
             .map(|pipe| pipe.name().to_string())
             .collect()
     };
-    assert_eq!(pipes_of(1), vec!["R", "PX"]);
-    assert_eq!(pipes_of(2), vec!["PX"]);
+    assert_eq!(pipes_of(1), vec!["R", "PX", "PY"]);
+    assert_eq!(pipes_of(2), vec!["PX", "PY"]);
     assert_eq!(pipes_of(3), vec!["PY"]);
     assert!(pipes_of(4).is_empty());
     for (stage_id, stage) in exec.pipelinexes().iter().enumerate() {
@@ -374,7 +379,7 @@ fn compile_orders_stages_after_every_feeder_of_a_shared_pipe() {
 }
 
 #[test]
-fn compile_rejects_a_pipe_twice_on_one_path() {
+fn compile_rejects_a_pipe_twice_in_one_channel() {
     let traces = trace_log();
     let implicit = source("Implicit", &traces);
     let looped = pipe("Looped", Some(&implicit), &traces);
@@ -392,13 +397,55 @@ fn compile_rejects_a_pipe_twice_on_one_path() {
         .expect("a looped pipe is rejected");
     assert_eq!(
         error,
-        CompileError::PipeOnItsOwnPath {
+        CompileError::PipeRepeated {
             pipeline: "Loop".to_string(),
+            pipe: "Looped".to_string(),
+            channel: 0,
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "pipeline 'Loop': pipe 'Looped' appears twice in channel 0"
+    );
+}
+
+// A shared pipe with two different downstream paths could not be drained once per lane
+// after all of its input, nor hand its output to one implicit source.
+#[test]
+fn compile_rejects_channels_that_diverge_after_a_shared_pipe() {
+    let traces = trace_log();
+    let shared = pipe("Shared", None, &traces);
+    let (p, q) = (pipe("P", None, &traces), pipe("Q", None, &traces));
+    let sink = shared_sink(ScriptedSink::new("Sink", vec![vec![]], Arc::clone(&traces)));
+    let pipeline = Pipeline::<TestTypes>::new(
+        "Diverging",
+        vec![
+            PipelineChannel::new(
+                source("A", &traces),
+                vec![Arc::clone(&shared), Arc::clone(&p)],
+            ),
+            PipelineChannel::new(source("B", &traces), vec![Arc::clone(&shared)]),
+            PipelineChannel::new(
+                source("C", &traces),
+                vec![Arc::clone(&shared), Arc::clone(&q)],
+            ),
+        ],
+        sink,
+    );
+    let error = compile(&pipeline, 1)
+        .err()
+        .expect("diverging channels are rejected");
+    assert_eq!(
+        error,
+        CompileError::SharedPipeDiverges {
+            pipeline: "Diverging".to_string(),
+            pipe: "Shared".to_string(),
+            channels: (0, 1),
         }
     );
     assert!(error
         .to_string()
-        .contains("would feed its own implicit source"));
+        .contains("channels that share a pipe must share every pipe after it"));
 }
 
 #[test]

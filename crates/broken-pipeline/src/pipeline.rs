@@ -67,10 +67,11 @@ impl<T: PipelineTypes> PipelineChannel<T> {
 /// One or more channels feeding a single shared sink.
 ///
 /// Several channels into one sink model union-all-like fan-in. Operators are shared
-/// (`Arc`), so the same pipe instance may appear in several channels: it then receives
-/// input from all of them, and its implicit source (if any) runs in a stage after every
-/// one of them, continuing with the pipes after it in the first channel that lists it
-/// (see [`crate::compile()`]). Each channel needs its own source.
+/// (`Arc`), so the same pipe instance may appear in several channels, provided they
+/// also share every pipe after it. The pipe then receives input from all of them, one
+/// channel at a time on each lane, is drained once per lane after all of them (see
+/// [`crate::PipeExec`]), and its implicit source (if any) runs in a stage after every
+/// one of them (see [`crate::compile()`]). Each channel needs its own source.
 pub struct Pipeline<T: PipelineTypes> {
     name: String,
     channels: Vec<PipelineChannel<T>>,

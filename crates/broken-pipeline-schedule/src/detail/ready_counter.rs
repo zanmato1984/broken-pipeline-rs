@@ -107,11 +107,19 @@ pub(crate) fn validate(
     if resumers.is_empty() {
         return Err(ScheduleError::EmptyResumers { awaiter });
     }
-    if num_readies == 0 {
+    if num_readies == 0 || num_readies > resumers.len() {
         return Err(ScheduleError::InvalidReadyCount {
             awaiter,
             num_readies,
+            num_resumers: resumers.len(),
         });
+    }
+    let mut seen = std::collections::HashSet::with_capacity(resumers.len());
+    if !resumers
+        .iter()
+        .all(|resumer| seen.insert(std::sync::Arc::as_ptr(resumer) as *const () as usize))
+    {
+        return Err(ScheduleError::DuplicateResumer { awaiter });
     }
     Ok(())
 }
@@ -131,8 +139,8 @@ macro_rules! define_awaiter {
             /// Creates an awaiter that becomes ready once `num_readies` of `resumers`
             /// have been resumed.
             ///
-            /// Fails if `resumers` is empty, `num_readies` is zero, or a resumer is
-            /// not a
+            /// Fails if `resumers` is empty or lists a resumer twice, if `num_readies`
+            /// is not in `1..=resumers.len()`, or if a resumer is not a
             #[doc = concat!("[`", stringify!($resumer), "`].")]
             pub fn new(
                 num_readies: usize,

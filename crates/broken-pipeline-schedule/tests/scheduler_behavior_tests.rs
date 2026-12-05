@@ -766,3 +766,146 @@ fn compiled_pipeline_runs_to_completion_on_every_scheduler() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------
+// Stress: resumers racing with suspension, injected errors and cancellation, many
+// times over, on every scheduler.
+
+/// Emits `1..=n` per lane, blocking on every 3rd call on a resumer that a helper thread
+/// resumes (so resumption races with the task suspending). Lane 1 fails at `fail_at`.
+struct RacySource {
+    n: i64,
+    lanes: Vec<Mutex<(i64, Option<SharedResumer>)>>,
+    helper: Mutex<std::sync::mpsc::Sender<SharedResumer>>,
+    fail_at: Option<i64>,
+}
+
+impl SourceOperator<Types> for RacySource {
+    fn name(&self) -> &str {
+        "RacySource"
+    }
+
+    fn source(&self, ctx: &TaskContext<Types>, thread_id: ThreadId) -> Result<OpOutput<i64>> {
+        let mut lane = self.lanes[thread_id].lock().unwrap();
+        if let Some(resumer) = lane.1.take() {
+            if !resumer.is_resumed() {
+                return Err("source re-entered while its resumer is pending".to_string());
+            }
+        }
+        lane.0 += 1;
+        if thread_id == 1 && Some(lane.0) == self.fail_at {
+            return Err("injected".to_string());
+        }
+        if lane.0 % 3 == 0 {
+            let resumer = ctx.make_resumer()?;
+            lane.1 = Some(Arc::clone(&resumer));
+            self.helper
+                .lock()
+                .unwrap()
+                .send(Arc::clone(&resumer))
+                .unwrap();
+            return Ok(OpOutput::Blocked(resumer));
+        }
+        if lane.0 > self.n {
+            return Ok(OpOutput::Finished(None));
+        }
+        Ok(OpOutput::SourcePipeHasMore(lane.0))
+    }
+}
+
+struct AddingSink(AtomicI64);
+
+impl SinkOperator<Types> for AddingSink {
+    fn name(&self) -> &str {
+        "AddingSink"
+    }
+
+    fn sink(
+        &self,
+        _: &TaskContext<Types>,
+        _: ThreadId,
+        input: Option<i64>,
+    ) -> Result<OpOutput<i64>> {
+        self.0.fetch_add(input.unwrap_or(0), Ordering::SeqCst);
+        Ok(OpOutput::PipeSinkNeedsMore)
+    }
+}
+
+fn run_racy_pipeline(
+    scheduler: &dyn Harness,
+    n: i64,
+    fail_at: Option<i64>,
+    cancel_after: Option<Duration>,
+) -> (Result<TaskStatus>, i64) {
+    const DOP: usize = 4;
+    let (tx, rx) = std::sync::mpsc::channel::<SharedResumer>();
+    let helper = thread::spawn(move || {
+        for (count, resumer) in rx.into_iter().enumerate() {
+            if count % 5 == 0 {
+                thread::sleep(Duration::from_micros(50));
+            }
+            resumer.resume();
+        }
+    });
+    let source = Arc::new(RacySource {
+        n,
+        lanes: (0..DOP).map(|_| Mutex::new((0, None))).collect(),
+        helper: Mutex::new(tx),
+        fail_at,
+    });
+    let sink = Arc::new(AddingSink(AtomicI64::new(0)));
+    let pipeline = Pipeline::<Types>::new(
+        "Racy",
+        vec![PipelineChannel::new(source, vec![])],
+        sink.clone(),
+    );
+    let exec = compile(&pipeline, DOP);
+    let handle = scheduler.schedule(
+        exec.pipelinexes()[0].pipe_exec().task_group(),
+        scheduler.ctx(),
+    );
+    if let Some(delay) = cancel_after {
+        thread::sleep(delay);
+        handle.cancel();
+    }
+    let result = handle.wait();
+    drop(exec);
+    drop(pipeline); // drops the source and with it the helper's channel
+    helper.join().unwrap();
+    (result, sink.0.load(Ordering::SeqCst))
+}
+
+#[test]
+fn stress_racing_resumes_errors_and_cancels() {
+    const N: i64 = 30;
+    // Every lane emits 1..=N except the multiples of 3, where it blocks instead.
+    let per_lane = (1..=N).filter(|value| value % 3 != 0).sum::<i64>();
+    for (name, scheduler) in all_schedulers() {
+        let scheduler: Arc<dyn Harness> = Arc::from(scheduler);
+        with_timeout(name, move || {
+            for iteration in 0..40 {
+                let (result, sum) = run_racy_pipeline(&*scheduler, N, None, None);
+                assert!(
+                    result.unwrap().is_finished(),
+                    "{name}, iteration {iteration}"
+                );
+                assert_eq!(sum, 4 * per_lane, "{name}, iteration {iteration}");
+
+                let (result, _) = run_racy_pipeline(&*scheduler, N, Some(10), None);
+                assert_eq!(
+                    result.unwrap_err(),
+                    "injected",
+                    "{name}, iteration {iteration}"
+                );
+
+                let delay = Duration::from_micros((iteration % 7) * 30);
+                let (result, _) = run_racy_pipeline(&*scheduler, 100_000, None, Some(delay));
+                let status = result.unwrap();
+                assert!(
+                    status.is_cancelled() || status.is_finished(),
+                    "{name}: {status:?}"
+                );
+            }
+        });
+    }
+}

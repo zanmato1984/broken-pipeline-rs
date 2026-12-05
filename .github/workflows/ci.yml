@@ -56,6 +56,9 @@ jobs:
   msrv:
     name: rust 1.85 (MSRV)
     runs-on: ubuntu-latest
+    env:
+      # rust-toolchain.toml pins `stable` and would win over a mere `rustup default`.
+      RUSTUP_TOOLCHAIN: "1.85"
 
     steps:
       - uses: actions/checkout@v4
@@ -63,8 +66,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.85
 
+      - name: Check the toolchain in use
+        run: rustc --version | grep -F 'rustc 1.85.'
+
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Build and test
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test --workspace --no-default-features

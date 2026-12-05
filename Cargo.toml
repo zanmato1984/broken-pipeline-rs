@@ -3,4 +3,5 @@ members = [
   "crates/broken-pipeline",
   "crates/broken-pipeline-schedule",
 ]
-resolver = "2"
+# MSRV-aware: prefer dependency versions that support our rust-version (1.85).
+resolver = "3"

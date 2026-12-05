@@ -26,12 +26,20 @@ pub enum ScheduleError {
         /// Awaiter type name.
         awaiter: &'static str,
     },
-    /// An awaiter was created with `num_readies == 0`.
+    /// An awaiter was created with `num_readies` outside `1..=resumers.len()`: it
+    /// could never become ready, or would be ready at once.
     InvalidReadyCount {
         /// Awaiter type name.
         awaiter: &'static str,
         /// The rejected count.
         num_readies: usize,
+        /// How many resumers the awaiter was given.
+        num_resumers: usize,
+    },
+    /// An awaiter was given the same resumer twice, which would count it twice.
+    DuplicateResumer {
+        /// Awaiter type name.
+        awaiter: &'static str,
     },
     /// An awaiter received a resumer created by a different scheduler.
     UnexpectedResumerType {
@@ -70,7 +78,14 @@ impl fmt::Display for ScheduleError {
             Self::InvalidReadyCount {
                 awaiter,
                 num_readies,
-            } => write!(f, "{awaiter}: num_readies must be > 0, got {num_readies}"),
+                num_resumers,
+            } => write!(
+                f,
+                "{awaiter}: num_readies must be in 1..={num_resumers}, got {num_readies}"
+            ),
+            Self::DuplicateResumer { awaiter } => {
+                write!(f, "{awaiter}: the same resumer was given twice")
+            }
             Self::UnexpectedResumerType { awaiter, expected } => {
                 write!(f, "{awaiter}: unexpected resumer type, expected {expected}")
             }

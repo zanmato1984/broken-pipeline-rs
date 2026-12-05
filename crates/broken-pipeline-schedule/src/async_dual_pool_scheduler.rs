@@ -93,6 +93,16 @@ impl<T: ScheduleTypes> AsyncDualPoolScheduler<T> {
         }
     }
 
+    /// Like [`Self::new`], but reports a failure to spawn the worker threads right
+    /// away instead of from every group scheduled later.
+    pub fn try_new(cpu_threads: usize, io_threads: usize) -> Result<Self, ScheduleError> {
+        let scheduler = Self::new(cpu_threads, io_threads);
+        match &scheduler.pools {
+            Ok(_) => Ok(scheduler),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
     /// Number of CPU worker threads (0 if the pools failed to start).
     pub fn cpu_threads(&self) -> usize {
         self.pools.as_ref().map_or(0, |pools| pools.cpu.threads())

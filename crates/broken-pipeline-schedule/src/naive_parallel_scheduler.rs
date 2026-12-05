@@ -7,11 +7,9 @@ use std::thread;
 use broken_pipeline::{BpResult, SharedAwaiter, SharedResumer, TaskContext, TaskGroup, TaskStatus};
 
 use crate::detail::{CallbackResumer, ConditionalAwaiter};
-use crate::group::{on_ready, GroupCore, Next, Unit, Wake};
+use crate::group::{on_ready, GroupCore, Next, TaskGroupHandle, Unit, Wake};
 use crate::scheduler::Scheduler;
 use crate::traits::{ScheduleError, ScheduleTypes};
-
-pub use crate::group::TaskGroupHandle;
 
 /// Minimal reference scheduler: every task instance gets its own OS thread.
 ///

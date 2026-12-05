@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Rust core implementation for Broken Pipeline"
+description = "The Broken Pipeline protocol: batch-at-a-time pipelines driven without blocking threads"
 publish = false
 
 [lib]

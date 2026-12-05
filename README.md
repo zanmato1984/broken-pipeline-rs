@@ -122,7 +122,8 @@ the tests can hold them to one standard:
 - A failing task cancels its group: sibling task instances, including those blocked on
   an awaiter, are woken and report `Cancelled`.
 - `TaskGroupHandle::cancel` does the same on request.
-- Task panics are reported as errors instead of hanging the group.
+- A panic, in a task or in user code a scheduler runs for it, is reported as an error
+  instead of hanging the group.
 
 `run_pipeline` runs a whole compiled pipeline on any of them, in protocol order:
 
@@ -133,7 +134,8 @@ the tests can hold them to one standard:
 
 It stops at the first failure to occur and reports it: the first task to fail, at the
 moment it fails, so a failure it causes elsewhere is not reported instead, even if that
-group ends sooner. A backend that fails while a stage runs cancels that stage. Before
+group ends sooner or the first failure occurred while the scheduler was still starting
+its group. A backend that fails while a stage runs cancels that stage. Before
 returning, it cancels the backends still running and waits for them.
 
 `run_pipeline_with` takes a `CancellationToken`, so another thread can stop the run (a

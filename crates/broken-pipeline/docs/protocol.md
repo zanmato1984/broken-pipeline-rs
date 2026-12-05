@@ -145,6 +145,7 @@ Channels may share a pipe (the same `Arc`), for fan-in into one operator. The ru
   drain's output goes once through the pipes after it.
 
 The runtime enforces these rules; operators do not need to.
+The tests in `tests/shared_pipe_tests.rs` walk through each rule call by call.
 
 ## The reference runtime: `PipeExec`
 

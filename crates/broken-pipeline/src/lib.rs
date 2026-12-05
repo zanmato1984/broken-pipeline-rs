@@ -88,6 +88,8 @@
 //! ```
 
 #![warn(missing_docs)]
+// Without the `arrow` feature there is no `traits::arrow` to link to; link to `traits`.
+#![cfg_attr(not(feature = "arrow"), doc = "[`traits::arrow`]: traits")]
 
 pub mod compile;
 pub mod operator;

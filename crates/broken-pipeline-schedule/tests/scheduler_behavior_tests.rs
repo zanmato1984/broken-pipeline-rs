@@ -2,15 +2,19 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use broken_pipeline::{
     compile, BpResult, Continuation, OpOutput, PipeOperator, Pipeline, PipelineChannel,
-    PipelineTypes, SharedResumer, SharedSourceOp, SinkOperator, SourceOperator, Task, TaskContext,
-    TaskGroup, TaskHint, TaskStatus, ThreadId,
+    PipelineTypes, SharedAwaiter, SharedResumer, SharedSourceOp, SinkOperator, SourceOperator,
+    Task, TaskContext, TaskGroup, TaskHint, TaskStatus, ThreadId,
+};
+use broken_pipeline_schedule::detail::{
+    CallbackResumer, ConditionalAwaiter, CoroAwaiter, CoroResumer, FutureAwaiter,
+    SingleThreadAwaiter, SingleThreadResumer,
 };
 use broken_pipeline_schedule::{
     run_pipeline, run_pipeline_with, AsyncDualPoolScheduler, CancellationToken,
@@ -424,6 +428,62 @@ fn cancel_wakes_a_blocked_continuation() {
     }
 }
 
+// A cancel stops what comes next, not the steps already running. A group whose task
+// instances all finish in the steps they were in when it was cancelled finishes, as
+// with the C++ schedulers, unless it has a continuation: that is not run once the
+// group is cancelled, and the group ends `Cancelled`.
+#[test]
+fn cancel_while_every_task_instance_finishes_its_running_step() {
+    for (name, scheduler) in all_schedulers() {
+        for with_continuation in [false, true] {
+            // Steps of a sequential group never overlap: one task instance.
+            let tasks = if scheduler.parallel() { 2 } else { 1 };
+            let (inside, go) = (
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let task = {
+                let (inside, go) = (Arc::clone(&inside), Arc::clone(&go));
+                Task::new("Finishing", move |_, _| {
+                    inside.fetch_add(1, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !go.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        thread::yield_now();
+                    }
+                    Ok(TaskStatus::Finished)
+                })
+            };
+            let continued = Arc::new(AtomicBool::new(false));
+            let group = if with_continuation {
+                let continued = Arc::clone(&continued);
+                let continuation = Continuation::new("Cont", move |_| {
+                    continued.store(true, Ordering::SeqCst);
+                    Ok(TaskStatus::Finished)
+                });
+                TaskGroup::with_continuation("G", task, tasks, continuation)
+            } else {
+                TaskGroup::new("G", task, tasks)
+            };
+            let handle = scheduler.schedule(group, scheduler.ctx());
+            wait_until(name, "steps never started", || {
+                inside.load(Ordering::SeqCst) == tasks
+            });
+            handle.cancel();
+            go.store(true, Ordering::SeqCst);
+            let status = with_timeout(name, move || handle.wait()).unwrap();
+            if with_continuation {
+                assert!(status.is_cancelled(), "{name}: {status:?}");
+                assert!(
+                    !continued.load(Ordering::SeqCst),
+                    "{name}: continuation ran"
+                );
+            } else {
+                assert!(status.is_finished(), "{name}: {status:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn cancelling_a_completed_group_changes_nothing() {
     for (name, scheduler) in all_schedulers() {
@@ -486,6 +546,48 @@ fn task_panic_is_reported_as_error() {
             "{name}: {error}"
         );
     }
+}
+
+/// Like `Types`, but its binding panics when asked to convert a task panic.
+struct PanickyBinding;
+
+impl PipelineTypes for PanickyBinding {
+    type Batch = i64;
+    type Error = String;
+    type Context = ();
+}
+
+impl ScheduleTypes for PanickyBinding {
+    fn from_schedule_error(error: ScheduleError) -> Self::Error {
+        if let ScheduleError::TaskPanicked { .. } = error {
+            panic!("cannot convert {error}");
+        }
+        error.to_string()
+    }
+}
+
+// A panic in user code a scheduler runs outside any step, here the binding's
+// conversion of a task panic it caught, escapes the scheduler's own code. The group
+// must fail with `TaskGroupThreadPanicked`, not stay unfinished forever.
+#[test]
+fn a_panic_outside_any_step_fails_the_group() {
+    fn run(name: &str, scheduler: impl Scheduler<PanickyBinding> + Send + 'static) {
+        let task = Task::new("Panicky", |_, _| -> BpResult<TaskStatus, PanickyBinding> {
+            panic!("kaboom")
+        });
+        let status = with_timeout(name, move || {
+            scheduler.schedule_and_wait(TaskGroup::new("G", task, 2), ())
+        });
+        assert_eq!(
+            status.err(),
+            Some(ScheduleError::TaskGroupThreadPanicked.to_string()),
+            "{name}"
+        );
+    }
+    run("naive", NaiveParallelScheduler::default());
+    run("async_dual_pool", AsyncDualPoolScheduler::new(4, 2));
+    run("parallel_coro", ParallelCoroScheduler::with_max_workers(4));
+    run("sequential_coro", SequentialCoroScheduler::default());
 }
 
 #[test]
@@ -1737,6 +1839,231 @@ fn run_pipeline_reports_the_root_cause_not_a_failure_it_caused() {
             run_pipeline(scheduler.as_scheduler(), &exec, &scheduler.ctx())
         });
         assert_eq!(status.err().as_deref(), Some("root cause"), "{name}");
+    }
+}
+
+/// Registers `callback` on a resumer made by any of the schedulers.
+fn add_callback(resumer: &SharedResumer, callback: impl Fn() + Send + Sync + 'static) {
+    let resumer = resumer.as_any();
+    if let Some(resumer) = resumer.downcast_ref::<CallbackResumer>() {
+        resumer.add_callback(callback);
+    } else if let Some(resumer) = resumer.downcast_ref::<CoroResumer>() {
+        resumer.add_callback(callback);
+    } else if let Some(resumer) = resumer.downcast_ref::<SingleThreadResumer>() {
+        resumer.add_callback(callback);
+    } else {
+        panic!("a resumer of none of the schedulers");
+    }
+}
+
+/// Registers `callback` on an awaiter made by any of the schedulers.
+fn on_ready(awaiter: &SharedAwaiter, callback: impl FnOnce() + Send + 'static) {
+    let awaiter = awaiter.as_any();
+    if let Some(awaiter) = awaiter.downcast_ref::<ConditionalAwaiter>() {
+        awaiter.on_ready(callback);
+    } else if let Some(awaiter) = awaiter.downcast_ref::<FutureAwaiter>() {
+        awaiter.on_ready(callback);
+    } else if let Some(awaiter) = awaiter.downcast_ref::<CoroAwaiter>() {
+        awaiter.on_ready(callback);
+    } else if let Some(awaiter) = awaiter.downcast_ref::<SingleThreadAwaiter>() {
+        awaiter.on_ready(callback);
+    } else {
+        panic!("an awaiter of none of the schedulers");
+    }
+}
+
+// A callback that panics, on the resumer or on the awaiter (registered before the
+// scheduler's, by the task that blocks), must not cost the blocked task its wake-up:
+// the panic reaches the thread that resumed, and the task runs on.
+#[test]
+fn a_panicking_resume_callback_does_not_lose_the_wake_up() {
+    for (name, scheduler) in all_schedulers() {
+        for on_awaiter in [false, true] {
+            let resumer = scheduler.ctx().make_resumer().unwrap();
+            if !on_awaiter {
+                add_callback(&resumer, || panic!("resumer callback panicked"));
+            }
+            let blocked = Arc::new(AtomicBool::new(false));
+            let task = {
+                let (resumer, blocked) = (Arc::clone(&resumer), Arc::clone(&blocked));
+                Task::new("Blocked", move |ctx: &TaskContext<Types>, _| {
+                    if blocked.load(Ordering::SeqCst) {
+                        return Ok(TaskStatus::Finished);
+                    }
+                    let awaiter = ctx.make_awaiter(vec![Arc::clone(&resumer)])?;
+                    if on_awaiter {
+                        on_ready(&awaiter, || panic!("awaiter callback panicked"));
+                    }
+                    blocked.store(true, Ordering::SeqCst);
+                    Ok(TaskStatus::Blocked(awaiter))
+                })
+            };
+            let handle = scheduler.schedule(TaskGroup::new("G", task, 1), scheduler.ctx());
+            wait_until(name, "task never blocked", || {
+                blocked.load(Ordering::SeqCst)
+            });
+            // Time to park the task: resuming sooner would not need a wake-up.
+            thread::sleep(Duration::from_millis(20));
+            let resumed = thread::spawn(move || resumer.resume()).join();
+            assert!(
+                resumed.is_err(),
+                "{name}: the panic did not reach the resumer"
+            );
+            let status = with_timeout(name, move || handle.wait());
+            assert!(status.unwrap().is_finished(), "{name}, {on_awaiter}");
+        }
+    }
+}
+
+/// Emits nothing; its frontend fails, the root cause. Task 1 fails once task 0 is
+/// blocked holding the sending end of a channel (the frontend's connection to the
+/// sink's backend, say). The group lets go of it when it is cancelled because task 1
+/// failed: then, and not before, the channel is hung up.
+struct HangingUpSource {
+    frontend_tasks: usize,
+    sender: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+}
+
+impl SourceOperator<Types> for HangingUpSource {
+    fn name(&self) -> &str {
+        "HangingUpSource"
+    }
+    fn source(&self, _: &TaskContext<Types>, _: ThreadId) -> Result<OpOutput<i64>> {
+        Ok(OpOutput::Finished(None))
+    }
+    fn frontend(&self) -> Vec<TaskGroup<Types>> {
+        let sender = Arc::clone(&self.sender);
+        let blocked = Arc::new(AtomicBool::new(false));
+        let task = Task::new("Frontend", move |ctx: &TaskContext<Types>, task_id| {
+            match task_id {
+                0 => {
+                    // The resumer is never resumed: it, and the sender its callback
+                    // holds, live as long as the group keeps the task's awaiter.
+                    let resumer = ctx.make_resumer()?;
+                    let sender = sender.lock().unwrap().take();
+                    add_callback(&resumer, move || {
+                        let _held = &sender;
+                    });
+                    blocked.store(true, Ordering::SeqCst);
+                    Ok(TaskStatus::Blocked(ctx.make_awaiter(vec![resumer])?))
+                }
+                1 => {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !blocked.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        thread::yield_now();
+                    }
+                    Err("frontend failed".to_string())
+                }
+                _ => Ok(TaskStatus::Finished),
+            }
+        });
+        vec![TaskGroup::new("Frontend", task, self.frontend_tasks)]
+    }
+}
+
+/// Discards batches; its backend fails once the channel it reads is hung up on.
+struct HungUpSink {
+    receiver: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl SinkOperator<Types> for HungUpSink {
+    fn name(&self) -> &str {
+        "HungUpSink"
+    }
+    fn sink(&self, _: &TaskContext<Types>, _: ThreadId, _: Option<i64>) -> Result<OpOutput<i64>> {
+        Ok(OpOutput::PipeSinkNeedsMore)
+    }
+    fn backend(&self) -> Option<TaskGroup<Types>> {
+        let receiver = Arc::clone(&self.receiver);
+        let task = Task::with_hint(
+            "Receive",
+            move |_, _| match receiver.lock().unwrap().try_recv() {
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err("backend failed: the frontend hung up".to_string())
+                }
+                _ => {
+                    thread::yield_now();
+                    Ok(TaskStatus::Continue)
+                }
+            },
+            TaskHint::io(),
+        );
+        Some(TaskGroup::new("Receive", task, 1))
+    }
+}
+
+/// The source's frontend fails, then the sink's backend because of it.
+fn hang_up_pipeline(frontend_tasks: usize) -> Pipeline<Types> {
+    let (sender, receiver) = mpsc::channel();
+    let source: SharedSourceOp<Types> = Arc::new(HangingUpSource {
+        frontend_tasks,
+        sender: Arc::new(Mutex::new(Some(sender))),
+    });
+    Pipeline::<Types>::new(
+        "HangUp",
+        vec![PipelineChannel::new(source, vec![])],
+        Arc::new(HungUpSink {
+            receiver: Arc::new(Mutex::new(receiver)),
+        }),
+    )
+}
+
+// Starting a large group takes a while, and its task 0 fails (and its failure brings
+// about the backend's) long before the scheduler returns its handle, the run's first
+// chance to watch it. The run hears of the backend's failure first, but must report
+// the frontend's, the first to occur.
+#[test]
+fn run_pipeline_reports_a_root_cause_that_failed_before_its_group_was_started() {
+    for (name, scheduler) in all_schedulers() {
+        // Starting this many task instances takes over a millisecond (a thread each
+        // for the naive scheduler).
+        let frontend_tasks = if name == "naive" { 256 } else { 10_000 };
+        let statuses = with_timeout(name, move || {
+            (0..3)
+                .map(|_| {
+                    let exec = compile(&hang_up_pipeline(frontend_tasks), 1).unwrap();
+                    run_pipeline(scheduler.as_scheduler(), &exec, &scheduler.ctx())
+                })
+                .collect::<Vec<_>>()
+        });
+        for status in statuses {
+            assert_eq!(status.err().as_deref(), Some("frontend failed"), "{name}");
+        }
+    }
+}
+
+/// Wraps a scheduler (as the `Scheduler` docs allow) and meters every group it
+/// starts, which takes a while.
+struct MeteringScheduler<'a>(&'a dyn Scheduler<Types>);
+
+impl Scheduler<Types> for MeteringScheduler<'_> {
+    fn make_task_context(&self, context: ()) -> TaskContext<Types> {
+        self.0.make_task_context(context)
+    }
+    fn schedule_task_group(
+        &self,
+        group: TaskGroup<Types>,
+        task_ctx: TaskContext<Types>,
+    ) -> TaskGroupHandle<Types> {
+        let handle = self.0.schedule_task_group(group, task_ctx);
+        thread::sleep(Duration::from_millis(30)); // writing a metrics record, say
+        handle
+    }
+    fn is_worker_thread(&self) -> bool {
+        self.0.is_worker_thread()
+    }
+}
+
+// The same with a small group, on a scheduler a wrapper slows down.
+#[test]
+fn run_pipeline_on_a_slow_wrapper_reports_the_root_cause() {
+    for (name, scheduler) in all_schedulers() {
+        let exec = compile(&hang_up_pipeline(2), 1).expect("valid pipeline");
+        let status = with_timeout(name, move || {
+            let metered = MeteringScheduler(scheduler.as_scheduler());
+            run_pipeline(&metered, &exec, &metered.make_task_context(()))
+        });
+        assert_eq!(status.err().as_deref(), Some("frontend failed"), "{name}");
     }
 }
 

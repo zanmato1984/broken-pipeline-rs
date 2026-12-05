@@ -84,9 +84,9 @@ impl<T: ScheduleTypes> Scheduler<T> for NaiveParallelScheduler<T> {
                 Unit::Continuation => "bp-naive-cont".to_string(),
             };
             let core_for_thread = Arc::clone(&core);
-            let spawned = thread::Builder::new()
-                .name(name)
-                .spawn(move || run_unit_blocking(&core_for_thread, unit));
+            let spawned = thread::Builder::new().name(name).spawn(move || {
+                core_for_thread.guard(|| run_unit_blocking(&core_for_thread, unit));
+            });
             if let Err(error) = spawned {
                 core.fail(ScheduleError::ThreadSpawnFailed {
                     reason: error.to_string(),

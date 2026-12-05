@@ -1,7 +1,14 @@
-//! Broken Pipeline: protocols for batch-at-a-time execution pipelines that are driven
+//! Broken Pipeline: a protocol for batch-at-a-time execution pipelines that are driven
 //! without blocking threads.
 //!
-//! This crate is the Rust port of the C++ `broken-pipeline` headers:
+//! Broken Pipeline lets any host, a new engine or an existing one, adopt pipelined,
+//! non-blocking execution without reshaping its scheduler, threading model or async
+//! model. The protocol assumes as little about them as it can: the host provides its
+//! types, drives task groups with its own scheduler, and wakes blocked tasks with its
+//! own primitives. The price is a high level of abstraction, paid on purpose.
+//!
+//! This crate is the Rust implementation of the protocol; the C++ implementation lives
+//! in the `broken-pipeline` repository. It contains:
 //!
 //! - [`task`]: the [`Task`] / [`TaskGroup`] / [`TaskStatus`] protocol between a
 //!   runtime and a scheduler, plus [`Resumer`] / [`Awaiter`] for non-blocking waits.
@@ -13,8 +20,27 @@
 //!   stage as `dop` parallel task instances.
 //! - [`traits::arrow`] (feature `arrow`, on by default): an Apache Arrow binding.
 //!
-//! Schedulers are not part of this crate; `broken-pipeline-schedule` provides
-//! ready-made ones.
+//! Schedulers are not part of this crate: a host drives task groups with its own. The
+//! `broken-pipeline-schedule` crate runs the protocol under four very different host
+//! models to validate it; it is not meant to be adopted.
+//!
+//! # Guides
+//!
+//! - [`guide::protocol`]: terms, the task and operator protocols, stages, the reference
+//!   runtime and the contracts between operators, runtime and host.
+//! - [`guide::adoption`]: how a host maps its types, scheduler, threads and wake-up
+//!   primitives onto the protocol, with a complete host.
+//! - [`guide::design`]: the tradeoffs made on purpose, including early termination.
+//!
+//! # Features
+//!
+//! - `send` (on by default): operators, resumers, awaiters, their factories, task and
+//!   continuation functions and the query context must be `Send + Sync`. Without it
+//!   they need not be, for a host that runs every lane on one thread; the bounds are
+//!   spelled [`MaybeSend`] and [`MaybeSync`]. The feature is global to a build: if any
+//!   crate in the dependency graph enables it (`broken-pipeline-schedule` does), the
+//!   bounds apply everywhere.
+//! - `arrow` (on by default): the Apache Arrow binding in [`traits::arrow`].
 //!
 //! # Example
 //!
@@ -88,8 +114,11 @@
 //! ```
 
 #![warn(missing_docs)]
+// Without the `arrow` feature there is no `traits::arrow` to link to; link to `traits`.
+#![cfg_attr(not(feature = "arrow"), doc = "[`traits::arrow`]: traits")]
 
 pub mod compile;
+pub mod guide;
 pub mod operator;
 pub mod pipeline;
 pub mod pipeline_exec;
@@ -108,4 +137,4 @@ pub use task::{
     Awaiter, Continuation, Resumer, SharedAwaiter, SharedResumer, Task, TaskContext, TaskGroup,
     TaskHint, TaskHintType, TaskStatus,
 };
-pub use types::{BpResult, PipelineTypes, TaskId, ThreadId};
+pub use types::{BpResult, MaybeSend, MaybeSync, PipelineTypes, TaskId, ThreadId};

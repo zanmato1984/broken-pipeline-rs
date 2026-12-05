@@ -5,6 +5,12 @@ version. Releases are tagged on GitHub; neither crate is published to crates.io.
 
 ## 0.2.0 (2026-12-05)
 
+Broken Pipeline lets any host, new or existing, adopt pipelined, non-blocking execution
+without reshaping its scheduler, threading model or async model. This release states
+that positioning in the documentation, makes the core's `Send + Sync` bounds optional,
+and describes `broken-pipeline-schedule` as what it is: a harness that validates the
+protocol under four very different host models, not a component to adopt.
+
 ### Fixed
 
 - `PipeExec` ran every task instance of a stage under one lock, so a stage with
@@ -36,9 +42,40 @@ version. Releases are tagged on GitHub; neither crate is published to crates.io.
   moved fewer batches in total than one. The tagged context is now kept per lane and
   channel, and per-lane state is cache-padded: time per batch of a lane stays flat
   from 1 to 8 lanes (`benches/lane_scaling.rs`).
+- `run_pipeline` could report a failure that another one caused instead of the root
+  cause, when the root cause occurred while the scheduler was still starting its group
+  (a large group, or a wrapper that meters `schedule_task_group`). Failures are now
+  numbered process-wide the moment their group records them, and the run reports the
+  one with the smallest number.
+- A resumer callback (`add_callback`) or awaiter callback (`on_ready`) that panicked
+  kept the blocked task from ever being woken. Resuming now wakes the awaiters first,
+  then runs the callbacks; every callback runs even if one panics, and the first panic
+  then reaches the thread that resumed.
+- A panic in user code a scheduler runs outside any task step
+  (`ScheduleTypes::from_schedule_error`, a `Drop` impl) left the group never
+  completing. The group now fails with `ScheduleError::TaskGroupThreadPanicked`, which
+  nothing returned before.
+- The `TaskGroupHandle::cancel` docs said `wait` then returns `Cancelled` unless a task
+  failed. It returns `Finished` when every task instance finishes the step it was in
+  and the group has no continuation, as with the C++ schedulers; the docs now say so.
+- `cargo doc -p broken-pipeline --no-default-features` failed on the link to
+  `traits::arrow`.
 
 ### Changed
 
+- The core's `Send + Sync` bounds (operator traits, `Resumer`, `Awaiter`, the resumer
+  and awaiter factories, task and continuation functions, `PipelineTypes::Context`)
+  are now `MaybeSend + MaybeSync`. These are `Send` / `Sync` with the new `send`
+  feature (on by default) and nothing without it, so a host whose lanes all run on one
+  thread can use types that are not `Send`. The feature is global to a build: if any
+  crate in the graph enables it (`broken-pipeline-schedule` does), the bounds apply
+  everywhere. `ResumerFactory<T>` / `AwaiterFactory<T>` are now
+  `Arc<dyn ResumerFactoryFn<T>>` / `Arc<dyn AwaiterFactoryFn<T>>`. Closures coerce as
+  before (`Arc::new(|resumers| ...)`), but an existing `Arc<dyn Fn(..) + Send + Sync>`
+  value no longer does.
+- The README and crate docs state Broken Pipeline's positioning, and describe the
+  schedule crate's schedulers and `run_pipeline` as the protocol's validation harness
+  instead of ready-made schedulers.
 - `compile` returns `Result<PipelineExec, CompileError>` and rejects a pipeline it
   cannot run: `dop` 0, one source feeding two channels, a pipe listed twice in one
   channel, or channels that share a pipe but not every pipe after it.
@@ -56,16 +93,34 @@ version. Releases are tagged on GitHub; neither crate is published to crates.io.
 
 ### Added
 
+- Guides in the core crate's docs (`broken_pipeline::guide`, also under
+  `crates/broken-pipeline/docs`): the protocol (terms, contracts between operators,
+  runtime and host), adoption (how a host maps its types, scheduler, threads and
+  wake-up primitives onto the protocol, with a complete host that runs as a doc test)
+  and design (the tradeoffs made on purpose, including the early-termination convention
+  for a `LIMIT`, with an example that runs as a doc test).
+- The `send` feature, `MaybeSend` / `MaybeSync`, and `task::ResumerFactoryFn` /
+  `task::AwaiterFactoryFn`. CI checks the core crate without `send`.
+- Tests that prove a `LIMIT` can end a run early by a flag in the host context: with
+  several lanes, channels and stages, shared pipes, output in flight, blocked sources
+  and source backends. They run on `PipeExec` and on every bundled scheduler, and end
+  `Finished` with exactly the limit's rows.
+- Deterministic tests for pipes shared by several channels, one rule each: output
+  pending in a shared pipe keeps the other channels from feeding it on that lane; a
+  shared pipe is drained once per lane, by the last channel to end; an implicit source
+  after a shared pipe starts only after every feeding channel, and a pipe spanning
+  stages is drained only in the last one.
 - `Scheduler` trait implemented by all four schedulers, and
   `TaskGroupHandle::cancel`. Only these schedulers create handles: the trait is for
   choosing among them or wrapping one.
-- `run_pipeline` runs a whole compiled pipeline: every stage, and the frontends and
-  backends of its sources and sink, in order. It reports the first failure to occur,
-  recorded the moment a task fails: a failure that one causes is not reported instead,
-  even if its group ends sooner. A backend that fails cancels the group running at the
-  time; the backends still running are cancelled and waited for before it returns.
-  `run_pipeline_with` and `CancellationToken` stop a run from another thread; one
-  token stops every run using it (both sides of a join, say).
+- `run_pipeline`, in the validation harness, runs a whole compiled pipeline: every
+  stage, and the frontends and backends of its sources and sink, in order. It reports
+  the first failure to occur, recorded the moment a task fails: a failure that one
+  causes is not reported instead, even if its group ends sooner. A backend that fails
+  cancels the group running at the time; the backends still running are cancelled and
+  waited for before it returns.
+  `run_pipeline_with` and `CancellationToken` stop a run from another thread (a query
+  abort); one token stops every run using it (both sides of a join, say).
 - A task of an `AsyncDualPoolScheduler` that waits for another group of the same
   scheduler gets `ScheduleError::WaitFromPoolWorker` instead of deadlocking once
   every worker waits; `run_pipeline` called there returns it before starting anything

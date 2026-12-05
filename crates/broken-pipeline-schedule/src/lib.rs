@@ -1,4 +1,12 @@
-//! Ready-made schedulers for [`broken_pipeline`] task groups.
+//! Schedulers that validate the [`broken_pipeline`] protocol.
+//!
+//! These four schedulers run the protocol under host models that have little in
+//! common: shared CPU and IO pools, one thread per task instance, a pool per group,
+//! and one thread per group. Running the same operators and the same runtime under all
+//! of them checks that the protocol works whatever the host looks like. They exist to
+//! validate the protocol, not as components to adopt: a host drives task groups with
+//! its own scheduler (see `broken_pipeline::guide::adoption`). They are also worked
+//! mappings of the protocol onto those models, for reference.
 //!
 //! | Scheduler | Threads | `TaskHint` | Blocked tasks |
 //! |---|---|---|---|

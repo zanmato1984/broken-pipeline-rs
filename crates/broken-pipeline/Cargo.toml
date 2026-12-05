@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Rust core implementation for Broken Pipeline"
+description = "The Broken Pipeline protocol: batch-at-a-time pipelines driven without blocking threads"
 publish = false
 
 [lib]
@@ -13,7 +13,11 @@ name = "broken_pipeline"
 path = "src/lib.rs"
 
 [features]
-default = ["arrow"]
+default = ["send", "arrow"]
+# Operators, resumers, awaiters, their factories, task and continuation functions and
+# the query context must be `Send + Sync` (see `MaybeSend` / `MaybeSync`). Global to a
+# build: any crate in the graph that enables it turns the bounds on everywhere.
+send = []
 # Apache Arrow `RecordBatch` binding under `broken_pipeline::traits::arrow`.
 arrow = ["dep:arrow-array", "dep:arrow-schema"]
 
@@ -25,6 +29,11 @@ arrow-schema = { version = "58", optional = true }
 name = "arrow_traits_tests"
 required-features = ["arrow"]
 
+[[test]]
+name = "parallel_tests"
+required-features = ["send"]
+
 [[bench]]
 name = "lane_scaling"
 harness = false
+required-features = ["send"]

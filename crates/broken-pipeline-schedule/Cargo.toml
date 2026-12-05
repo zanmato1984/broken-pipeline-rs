@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Ready-made schedulers for Broken Pipeline task groups"
+description = "Schedulers that validate the Broken Pipeline protocol under different host models"
 publish = false
 
 [lib]
@@ -18,7 +18,8 @@ arrow = ["dep:arrow-schema", "broken-pipeline/arrow"]
 
 [dependencies]
 arrow-schema = { version = "58", optional = true }
-broken-pipeline = { path = "../broken-pipeline", default-features = false }
+# The schedulers run tasks on several threads, so they need the `Send + Sync` bounds.
+broken-pipeline = { path = "../broken-pipeline", default-features = false, features = ["send"] }
 
 [[test]]
 name = "scheduler_tests"

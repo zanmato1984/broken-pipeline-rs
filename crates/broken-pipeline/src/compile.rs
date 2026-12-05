@@ -15,6 +15,11 @@ use crate::types::PipelineTypes;
 /// channel: the operators after it form a channel in a later stage, rooted at the
 /// implicit source. Stage 0 holds every original channel. Implicit sources are owned
 /// by the stage that runs them.
+///
+/// # Panics
+///
+/// Panics if the same source operator (the same `Arc`) feeds more than one channel:
+/// every channel needs its own source.
 pub fn compile<T: PipelineTypes>(pipeline: &Pipeline<T>, dop: usize) -> PipelineExec<T> {
     let mut topology = HashMap::<usize, TopologyEntry<T>>::new();
     let mut sources_keep_order = Vec::<usize>::new();
@@ -24,10 +29,19 @@ pub fn compile<T: PipelineTypes>(pipeline: &Pipeline<T>, dop: usize) -> Pipeline
     for channel in pipeline.channels() {
         let mut stage_id = 0usize;
         let source_id = arc_id(channel.source());
-        topology.entry(source_id).or_insert_with(|| TopologyEntry {
-            stage_id,
-            channel: channel.clone(),
-        });
+        assert!(
+            !topology.contains_key(&source_id),
+            "pipeline '{}': source '{}' feeds more than one channel",
+            pipeline.name(),
+            channel.source().name(),
+        );
+        topology.insert(
+            source_id,
+            TopologyEntry {
+                stage_id,
+                channel: channel.clone(),
+            },
+        );
         sources_keep_order.push(source_id);
         stage_id += 1;
 

@@ -55,12 +55,26 @@ pub type AwaiterFactory<T> =
 ///
 /// Schedulers build it (for example with `make_task_context` in
 /// `broken-pipeline-schedule`); Broken Pipeline never constructs one itself.
-#[derive(Clone)]
 pub struct TaskContext<T: PipelineTypes> {
-    context: Arc<T::Context>,
+    // Everything but the input id lives behind one Arc, so tagging a context with an
+    // input id (once per PipeExec step) costs a single reference-count update.
+    shared: Arc<SharedContext<T>>,
     input_id: Option<usize>,
+}
+
+struct SharedContext<T: PipelineTypes> {
+    context: Arc<T::Context>,
     resumer_factory: ResumerFactory<T>,
     awaiter_factory: AwaiterFactory<T>,
+}
+
+impl<T: PipelineTypes> Clone for TaskContext<T> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            input_id: self.input_id,
+        }
+    }
 }
 
 impl<T: PipelineTypes> TaskContext<T> {
@@ -70,12 +84,7 @@ impl<T: PipelineTypes> TaskContext<T> {
         resumer_factory: ResumerFactory<T>,
         awaiter_factory: AwaiterFactory<T>,
     ) -> Self {
-        Self {
-            context: Arc::new(context),
-            input_id: None,
-            resumer_factory,
-            awaiter_factory,
-        }
+        Self::from_shared_context(Arc::new(context), resumer_factory, awaiter_factory)
     }
 
     /// Creates a context sharing an existing query context.
@@ -85,21 +94,23 @@ impl<T: PipelineTypes> TaskContext<T> {
         awaiter_factory: AwaiterFactory<T>,
     ) -> Self {
         Self {
-            context,
+            shared: Arc::new(SharedContext {
+                context,
+                resumer_factory,
+                awaiter_factory,
+            }),
             input_id: None,
-            resumer_factory,
-            awaiter_factory,
         }
     }
 
     /// The query-level context.
     pub fn context(&self) -> &T::Context {
-        self.context.as_ref()
+        self.shared.context.as_ref()
     }
 
     /// A shared handle to the query-level context.
     pub fn shared_context(&self) -> Arc<T::Context> {
-        Arc::clone(&self.context)
+        Arc::clone(&self.shared.context)
     }
 
     /// Identity of the channel input currently being executed, if any.
@@ -113,21 +124,19 @@ impl<T: PipelineTypes> TaskContext<T> {
     /// Returns a copy of this context tagged with `input_id`.
     pub fn with_input_id(&self, input_id: usize) -> Self {
         Self {
-            context: self.context.clone(),
+            shared: Arc::clone(&self.shared),
             input_id: Some(input_id),
-            resumer_factory: Arc::clone(&self.resumer_factory),
-            awaiter_factory: Arc::clone(&self.awaiter_factory),
         }
     }
 
     /// Creates a resumer understood by the current scheduler.
     pub fn make_resumer(&self) -> BpResult<SharedResumer, T> {
-        (self.resumer_factory)()
+        (self.shared.resumer_factory)()
     }
 
     /// Groups `resumers` into an awaiter understood by the current scheduler.
     pub fn make_awaiter(&self, resumers: Vec<SharedResumer>) -> BpResult<SharedAwaiter, T> {
-        (self.awaiter_factory)(resumers)
+        (self.shared.awaiter_factory)(resumers)
     }
 }
 
@@ -345,12 +354,22 @@ impl<T: PipelineTypes> Continuation<T> {
 }
 
 /// `num_tasks` parallel instances of one [`Task`], plus an optional [`Continuation`].
-#[derive(Clone)]
 pub struct TaskGroup<T: PipelineTypes> {
     name: String,
     task: Task<T>,
     num_tasks: usize,
     continuation: Option<Continuation<T>>,
+}
+
+impl<T: PipelineTypes> Clone for TaskGroup<T> {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            task: self.task.clone(),
+            num_tasks: self.num_tasks,
+            continuation: self.continuation.clone(),
+        }
+    }
 }
 
 impl<T: PipelineTypes> TaskGroup<T> {

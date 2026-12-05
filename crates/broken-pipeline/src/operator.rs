@@ -11,6 +11,7 @@
 //! same lane concurrently, but different lanes run in parallel, so operators must be
 //! safe to call from several lanes at once (shared sinks in particular).
 
+use std::fmt;
 use std::sync::Arc;
 
 use crate::task::{SharedResumer, TaskContext, TaskGroup};
@@ -46,6 +47,24 @@ pub enum OpOutput<B> {
     Finished(Option<B>),
     /// Cancellation marker used by the reference runtime.
     Cancelled,
+}
+
+/// Batches are printed with their own `Debug`; resumers print as `Blocked(..)`.
+impl<B: fmt::Debug> fmt::Debug for OpOutput<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PipeSinkNeedsMore => f.write_str("PipeSinkNeedsMore"),
+            Self::PipeEven(batch) => f.debug_tuple("PipeEven").field(batch).finish(),
+            Self::SourcePipeHasMore(batch) => {
+                f.debug_tuple("SourcePipeHasMore").field(batch).finish()
+            }
+            Self::Blocked(_) => f.write_str("Blocked(..)"),
+            Self::PipeYield => f.write_str("PipeYield"),
+            Self::PipeYieldBack => f.write_str("PipeYieldBack"),
+            Self::Finished(batch) => f.debug_tuple("Finished").field(batch).finish(),
+            Self::Cancelled => f.write_str("Cancelled"),
+        }
+    }
 }
 
 impl<B> OpOutput<B> {
@@ -166,7 +185,10 @@ pub trait PipeOperator<T: PipelineTypes>: Send + Sync {
         _ctx: &TaskContext<T>,
         _thread_id: ThreadId,
     ) -> BpResult<OpOutput<T::Batch>, T> {
-        panic!("drain() called for a pipe without drain support")
+        panic!(
+            "pipe '{}' reports has_drain() but does not implement drain()",
+            self.name()
+        )
     }
 
     /// Returning a source splits the pipeline here: the operators after this pipe

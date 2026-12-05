@@ -194,3 +194,48 @@ fn compile_implicit_source_stage_preserves_input_id() {
         &implicit
     ));
 }
+
+#[test]
+#[should_panic(expected = "source 'Shared' feeds more than one channel")]
+fn compile_rejects_a_source_shared_by_two_channels() {
+    let traces = trace_log();
+    let source = shared_source(ScriptedSource::new(
+        "Shared",
+        vec![vec![]],
+        Arc::clone(&traces),
+    ));
+    let sink = shared_sink(ScriptedSink::new("Sink", vec![vec![]], traces));
+    let pipeline = Pipeline::<TestTypes>::new(
+        "SharedSource",
+        vec![
+            PipelineChannel::new(Arc::clone(&source), vec![]),
+            PipelineChannel::new(Arc::clone(&source), vec![]),
+        ],
+        sink,
+    );
+    compile(&pipeline, 1);
+}
+
+#[test]
+fn compiled_plans_clone_and_name_their_task_groups_after_the_stage() {
+    let traces = trace_log();
+    let source = shared_source(ScriptedSource::new(
+        "Source",
+        vec![vec![]],
+        Arc::clone(&traces),
+    ));
+    let sink = shared_sink(ScriptedSink::new("Sink", vec![vec![]], traces));
+    let pipeline =
+        Pipeline::<TestTypes>::new("Named", vec![PipelineChannel::new(source, vec![])], sink);
+    // `TestTypes` is not `Clone`; cloning the plan must not require it.
+    let exec = compile(&pipeline, 2).clone();
+    let stage = exec.pipelinexes()[0].clone();
+    let group = stage.pipe_exec().task_group();
+
+    assert_eq!(stage.name(), "pipelinexe0(Named)");
+    assert_eq!(stage.pipe_exec().name(), stage.name());
+    assert_eq!(group.name(), stage.name());
+    assert_eq!(group.task().name(), stage.name());
+    assert_eq!(group.num_tasks(), 2);
+    let _sink_groups = exec.sink().clone();
+}

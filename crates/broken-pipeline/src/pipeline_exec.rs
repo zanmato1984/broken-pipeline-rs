@@ -22,7 +22,6 @@ use crate::task::{SharedResumer, Task, TaskContext, TaskGroup, TaskStatus};
 use crate::types::{BpResult, PipelineTypes, TaskId, ThreadId};
 
 /// Frontend/backend task groups contributed by one channel source.
-#[derive(Clone)]
 pub struct SourceExec<T: PipelineTypes> {
     /// Task groups to schedule before the stage that calls the source.
     pub frontend: Vec<TaskGroup<T>>,
@@ -30,13 +29,30 @@ pub struct SourceExec<T: PipelineTypes> {
     pub backend: Option<TaskGroup<T>>,
 }
 
+impl<T: PipelineTypes> Clone for SourceExec<T> {
+    fn clone(&self) -> Self {
+        Self {
+            frontend: self.frontend.clone(),
+            backend: self.backend.clone(),
+        }
+    }
+}
+
 /// Frontend/backend task groups contributed by the pipeline sink.
-#[derive(Clone)]
 pub struct SinkExec<T: PipelineTypes> {
     /// Task groups to schedule after every stage feeding the sink has finished.
     pub frontend: Vec<TaskGroup<T>>,
     /// Optional IO-readiness task group, typically scheduled ahead of the stages.
     pub backend: Option<TaskGroup<T>>,
+}
+
+impl<T: PipelineTypes> Clone for SinkExec<T> {
+    fn clone(&self) -> Self {
+        Self {
+            frontend: self.frontend.clone(),
+            backend: self.backend.clone(),
+        }
+    }
 }
 
 /// One compiled pipeline stage: a set of channels sharing the pipeline sink.
@@ -112,17 +128,32 @@ impl<T: PipelineTypes> Pipelinexe<T> {
     ///
     /// Each call returns an independent runtime with its own per-task state.
     pub fn pipe_exec(&self) -> PipeExec<T> {
-        PipeExec::new(self.channels.clone(), Arc::clone(&self.sink), self.dop)
+        PipeExec::new(
+            self.name.clone(),
+            self.channels.clone(),
+            Arc::clone(&self.sink),
+            self.dop,
+        )
     }
 }
 
 /// A compiled pipeline: ordered stages plus the sink's frontend/backend task groups.
-#[derive(Clone)]
 pub struct PipelineExec<T: PipelineTypes> {
     name: String,
     sink: SinkExec<T>,
     pipelinexes: Vec<Pipelinexe<T>>,
     dop: usize,
+}
+
+impl<T: PipelineTypes> Clone for PipelineExec<T> {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            sink: self.sink.clone(),
+            pipelinexes: self.pipelinexes.clone(),
+            dop: self.dop,
+        }
+    }
 }
 
 impl<T: PipelineTypes> PipelineExec<T> {
@@ -178,6 +209,7 @@ impl<T: PipelineTypes> PipelineExec<T> {
 /// re-entered first on the following call, so the yield/yield-back handshake runs on
 /// the lane the scheduler picked for it.
 pub struct PipeExec<T: PipelineTypes> {
+    name: String,
     dop: usize,
     exec: Arc<ExecState<T>>,
 }
@@ -185,6 +217,7 @@ pub struct PipeExec<T: PipelineTypes> {
 impl<T: PipelineTypes> Clone for PipeExec<T> {
     fn clone(&self) -> Self {
         Self {
+            name: self.name.clone(),
             dop: self.dop,
             exec: Arc::clone(&self.exec),
         }
@@ -193,14 +226,21 @@ impl<T: PipelineTypes> Clone for PipeExec<T> {
 
 impl<T: PipelineTypes> PipeExec<T> {
     pub(crate) fn new(
+        name: String,
         channels: Vec<PipelineChannel<T>>,
         sink: SharedSinkOp<T>,
         dop: usize,
     ) -> Self {
         Self {
+            name,
             dop,
             exec: Arc::new(ExecState::new(channels, sink, dop)),
         }
+    }
+
+    /// Name of the stage this runtime executes (also the name of its task group).
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Number of task instances.
@@ -214,8 +254,10 @@ impl<T: PipelineTypes> PipeExec<T> {
         T: 'static,
     {
         let exec = self.clone();
-        let task = Task::new(String::new(), move |ctx, task_id| exec.step(ctx, task_id));
-        TaskGroup::new(String::new(), task, self.dop)
+        let task = Task::new(self.name.clone(), move |ctx, task_id| {
+            exec.step(ctx, task_id)
+        });
+        TaskGroup::new(self.name.clone(), task, self.dop)
     }
 
     /// Runs one small step of task instance `task_id`.

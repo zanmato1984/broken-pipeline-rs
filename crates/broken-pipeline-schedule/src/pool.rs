@@ -126,8 +126,9 @@ fn worker_loop(shared: &PoolShared) {
             }
         };
         match job {
-            // Jobs submitted by this crate never unwind (task panics are caught where
-            // the task runs); this only keeps the worker alive if one does anyway.
+            // A job that drives a group fails the group if a panic escapes it (see
+            // `GroupCore::guard`), and only unwinds if failing it panics too: this
+            // keeps the worker alive then.
             Some(job) => {
                 let _ = catch_unwind(AssertUnwindSafe(job));
             }

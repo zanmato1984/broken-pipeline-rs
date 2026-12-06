@@ -54,7 +54,11 @@ pub enum ScheduleError {
         /// Awaiter type the scheduler requires.
         expected: &'static str,
     },
-    /// A scheduler-internal thread panicked.
+    /// A panic escaped a scheduler's own code on one of its threads, outside any task
+    /// or continuation step (whose panics are [`ScheduleError::TaskPanicked`]): from
+    /// user code it runs there, such as a `Drop` impl of a value the group lets go of,
+    /// or [`ScheduleTypes::from_schedule_error`] for another error. The group fails
+    /// with this error instead of never completing.
     TaskGroupThreadPanicked,
     /// A task or continuation panicked; the panic was caught.
     TaskPanicked {

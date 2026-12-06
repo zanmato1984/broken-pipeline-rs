@@ -10,12 +10,15 @@
 //! Every callback receives a [`ThreadId`] lane; [`crate::PipeExec`] never calls the
 //! same lane concurrently, but different lanes run in parallel, so operators must be
 //! safe to call from several lanes at once (shared sinks in particular).
+//!
+//! The operator traits require `Send + Sync` unless the `send` feature is off (see
+//! [`crate::MaybeSend`]), in which case the host runs every lane on one thread.
 
 use std::fmt;
 use std::sync::Arc;
 
 use crate::task::{SharedResumer, TaskContext, TaskGroup};
-use crate::types::{BpResult, PipelineTypes, ThreadId};
+use crate::types::{BpResult, MaybeSend, MaybeSync, PipelineTypes, ThreadId};
 
 /// Flow-control and execution-control signal returned by operator callbacks.
 ///
@@ -141,7 +144,7 @@ pub type SharedPipeOp<T> = Arc<dyn PipeOperator<T>>;
 pub type SharedSinkOp<T> = Arc<dyn SinkOperator<T>>;
 
 /// Produces batches at the head of a channel.
-pub trait SourceOperator<T: PipelineTypes>: Send + Sync {
+pub trait SourceOperator<T: PipelineTypes>: MaybeSend + MaybeSync {
     /// Operator name (informational).
     fn name(&self) -> &str;
 
@@ -167,7 +170,7 @@ pub trait SourceOperator<T: PipelineTypes>: Send + Sync {
 }
 
 /// Transforms batches in the middle of a channel.
-pub trait PipeOperator<T: PipelineTypes>: Send + Sync {
+pub trait PipeOperator<T: PipelineTypes>: MaybeSend + MaybeSync {
     /// Operator name (informational).
     fn name(&self) -> &str;
 
@@ -214,7 +217,7 @@ pub trait PipeOperator<T: PipelineTypes>: Send + Sync {
 }
 
 /// Consumes the output of every channel of a stage.
-pub trait SinkOperator<T: PipelineTypes>: Send + Sync {
+pub trait SinkOperator<T: PipelineTypes>: MaybeSend + MaybeSync {
     /// Operator name (informational).
     fn name(&self) -> &str;
 

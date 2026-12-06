@@ -7,6 +7,8 @@ use broken_pipeline::Resumer;
 use super::CallbackResumer;
 
 /// Resumer used by [`crate::ParallelCoroScheduler`] (paired with [`super::CoroAwaiter`]).
+///
+/// It resumes like a [`CallbackResumer`]: awaiters first, then callbacks.
 #[derive(Default)]
 pub struct CoroResumer {
     inner: CallbackResumer,

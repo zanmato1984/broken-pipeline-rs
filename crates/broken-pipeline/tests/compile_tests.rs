@@ -383,6 +383,52 @@ fn compile_orders_stages_after_every_feeder_of_a_shared_pipe() {
     assert!(stage(3).drains(0, 0)); // SX: PY
 }
 
+// A shared pipe S followed by J, which has an implicit source: J's implicit source
+// starts only after every channel feeding J has ended, here one that only starts in a
+// later stage. Each pipe is drained in the last stage it runs in.
+#[test]
+fn compile_starts_an_implicit_source_after_a_shared_pipe_once_every_feeding_channel_ends() {
+    let traces = trace_log();
+    let (sk, sj) = (source("SK", &traces), source("SJ", &traces));
+    let k = pipe("K", Some(&sk), &traces);
+    let s = pipe("S", None, &traces);
+    let j = pipe("J", Some(&sj), &traces);
+    let t = pipe("T", None, &traces);
+    let sink = shared_sink(ScriptedSink::new("Sink", vec![vec![]], Arc::clone(&traces)));
+    let pipeline = Pipeline::<TestTypes>::new(
+        "SharedPipe",
+        vec![
+            // A: SrcA -> S -> J -> T
+            PipelineChannel::new(
+                source("SrcA", &traces),
+                vec![Arc::clone(&s), Arc::clone(&j), Arc::clone(&t)],
+            ),
+            // B: SrcB -> K -> S -> J -> T
+            PipelineChannel::new(source("SrcB", &traces), vec![k, s, j, t]),
+        ],
+        sink,
+    );
+
+    let exec = compile(&pipeline, 1).expect("valid pipeline");
+
+    // K's implicit source SK feeds S, and so J, in stage 1 (SK -> S -> J -> T). SJ must
+    // not start next to it: it runs in stage 2.
+    assert_eq!(
+        stage_sources(&exec),
+        [vec!["SrcA", "SrcB"], vec!["SK"], vec!["SJ"]]
+    );
+    // S and J run in stages 0 and 1, T in all three.
+    let stage = |id: usize| &exec.pipelinexes()[id];
+    // A: S, J, T
+    assert!(!stage(0).drains(0, 0) && !stage(0).drains(0, 1) && !stage(0).drains(0, 2));
+    // B: K, then S, J, T
+    assert!(stage(0).drains(1, 0));
+    assert!(!stage(0).drains(1, 1) && !stage(0).drains(1, 2) && !stage(0).drains(1, 3));
+    assert!(stage(1).drains(0, 0) && stage(1).drains(0, 1)); // SK: S, J
+    assert!(!stage(1).drains(0, 2)); // SK: T
+    assert!(stage(2).drains(0, 0)); // SJ: T
+}
+
 // An implicit source is a source like any other: it must not also feed another channel.
 #[test]
 fn compile_rejects_an_implicit_source_that_feeds_another_channel() {

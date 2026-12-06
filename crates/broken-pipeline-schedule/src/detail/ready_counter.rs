@@ -1,5 +1,7 @@
 //! Shared readiness bookkeeping behind every awaiter in this crate.
 
+use std::any::Any;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Condvar, Mutex};
 
 use broken_pipeline::SharedResumer;
@@ -8,6 +10,28 @@ use crate::traits::ScheduleError;
 
 /// Callback run once an awaiter becomes ready.
 pub type ReadyCallback = Box<dyn FnOnce() + Send + 'static>;
+
+/// Runs calls of which none may be skipped, such as those that wake parked tasks, even
+/// if some panic: a panic is held back until [`CallEach::finish`], which raises the
+/// first one again, on the thread that made the calls.
+#[derive(Default)]
+pub(crate) struct CallEach {
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+impl CallEach {
+    pub(crate) fn call(&mut self, call: impl FnOnce()) {
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(call)) {
+            self.panic.get_or_insert(panic);
+        }
+    }
+
+    pub(crate) fn finish(self) {
+        if let Some(panic) = self.panic {
+            resume_unwind(panic);
+        }
+    }
+}
 
 /// Counts resumed resumers and wakes waiters once `num_readies` of them resumed.
 ///
@@ -46,9 +70,13 @@ impl ReadyCounter {
             self.ready.notify_all();
             std::mem::take(&mut state.callbacks)
         };
+        // A callback registered on the awaiter before the scheduler's (by the task
+        // that returned it) may panic; the scheduler's must still wake the task.
+        let mut calls = CallEach::default();
         for callback in callbacks {
-            callback();
+            calls.call(callback);
         }
+        calls.finish();
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -185,6 +213,8 @@ macro_rules! define_awaiter {
             /// Runs `callback` once the awaiter is ready (immediately if it already
             /// is). The callback runs on the thread that resumes the last required
             /// resumer, so it should only hand work off (for example, enqueue a task).
+            /// If it panics, the other callbacks (the scheduler's among them) still
+            /// run; then the panic reaches the thread that resumed.
             pub fn on_ready<F>(&self, callback: F)
             where
                 F: FnOnce() + Send + 'static,

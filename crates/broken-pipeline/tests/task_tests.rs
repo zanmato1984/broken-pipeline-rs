@@ -1,3 +1,7 @@
+// Without the `send` feature resumers and contexts are not `Send`, so neither is what
+// holds them, yet the API keeps it in an `Arc`.
+#![cfg_attr(not(feature = "send"), allow(clippy::arc_with_non_send_sync))]
+
 mod support;
 
 use std::sync::Arc;

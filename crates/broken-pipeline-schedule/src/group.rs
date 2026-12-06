@@ -2,7 +2,7 @@
 //! by the pool-based schedulers.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use broken_pipeline::{
@@ -55,9 +55,12 @@ impl<T: ScheduleTypes> TaskGroupHandle<T> {
     ///
     /// Steps that are already running finish normally. Every later step, including
     /// the next step of a task blocked on an awaiter (which is woken for it) and the
-    /// continuation, is reported as `Cancelled` without invoking the task, so
-    /// [`TaskGroupHandle::wait`] returns `Ok(TaskStatus::Cancelled)` unless a task
-    /// failed first. Has no effect on a group that already completed.
+    /// continuation, is reported as `Cancelled` without invoking the task. So
+    /// [`TaskGroupHandle::wait`] returns the error of the first task to fail, if one
+    /// does; else `Ok(TaskStatus::Cancelled)` if a step was reported `Cancelled`; else
+    /// `Ok(TaskStatus::Finished)`: every task instance finished in the step it was
+    /// running, and the group has no continuation. Has no effect on a group that
+    /// already completed.
     pub fn cancel(&self) {
         if let Some(core) = self.core.upgrade() {
             core.cancel();
@@ -112,8 +115,18 @@ impl<T: ScheduleTypes> TaskGroupHandle<T> {
     /// tasks fails (while its other task instances may still run), or when it
     /// completes without finishing otherwise, such as `Cancelled`; at once if that
     /// happened already. Never called if the group finishes.
-    pub(crate) fn on_failure(&self, watcher: impl FnOnce() + Send + 'static) {
+    ///
+    /// `watcher` gets the failure's place in the order in which failures were
+    /// recorded, process-wide: one recorded before it, in any group, has a smaller
+    /// number, however late its own watcher is registered or called.
+    pub(crate) fn on_failure(&self, watcher: impl FnOnce(u64) + Send + 'static) {
         self.completion.watch_failure(Box::new(watcher));
+    }
+
+    /// The number [`TaskGroupHandle::on_failure`] gives the group's failure, if it
+    /// was recorded already.
+    pub(crate) fn failure_order(&self) -> Option<u64> {
+        self.completion.failure_order()
     }
 }
 
@@ -142,15 +155,25 @@ impl<T: ScheduleTypes> Drop for TaskGroupHandle<T> {
     }
 }
 
-type FailureWatcher = Box<dyn FnOnce() + Send>;
+type FailureWatcher = Box<dyn FnOnce(u64) + Send>;
+
+/// Numbers failures in the order they are recorded, across every group of every
+/// scheduler (see [`TaskGroupHandle::on_failure`]).
+static NEXT_FAILURE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a group is known not to finish.
+enum Outcome {
+    /// Not known yet: the watchers to call if it fails.
+    Pending(Vec<FailureWatcher>),
+    /// It will not finish; its failure's number from [`NEXT_FAILURE`].
+    Failed(u64),
+    Finished,
+}
 
 struct Completion<T: ScheduleTypes> {
     result: Mutex<Option<BpResult<TaskStatus, T>>>,
     done: Condvar,
-    /// Called once the group is known not to finish (see
-    /// [`TaskGroupHandle::on_failure`]). Once that is known, holds whether the group
-    /// failed instead, for watchers that come later.
-    failure_watchers: Mutex<Result<Vec<FailureWatcher>, bool>>,
+    outcome: Mutex<Outcome>,
 }
 
 impl<T: ScheduleTypes> Completion<T> {
@@ -158,21 +181,21 @@ impl<T: ScheduleTypes> Completion<T> {
         Self {
             result: Mutex::new(None),
             done: Condvar::new(),
-            failure_watchers: Mutex::new(Ok(Vec::new())),
+            outcome: Mutex::new(Outcome::Pending(Vec::new())),
         }
     }
 
+    /// Completes the group, once (a group completes once; later calls change
+    /// nothing).
     fn complete(&self, result: BpResult<TaskStatus, T>) {
-        let finished = matches!(&result, Ok(status) if status.is_finished());
-        {
-            let mut slot = self.result.lock().expect("completion mutex poisoned");
-            if slot.is_some() {
-                return;
-            }
+        // Settled first, so that a failure is recorded, and its watchers told, before
+        // a thread waiting for the group sees it end.
+        self.settle(!matches!(&result, Ok(status) if status.is_finished()));
+        let mut slot = self.result.lock().expect("completion mutex poisoned");
+        if slot.is_none() {
             *slot = Some(result);
             self.done.notify_all();
         }
-        self.settle(!finished);
     }
 
     /// A task of the group failed: the group will not finish.
@@ -180,39 +203,49 @@ impl<T: ScheduleTypes> Completion<T> {
         self.settle(true);
     }
 
-    /// Records whether the group failed, the first time only, and calls the failure
-    /// watchers if it did.
+    /// Records whether the group failed, the first time only; if it did, numbers the
+    /// failure and calls the failure watchers.
     fn settle(&self, failed: bool) {
-        let watchers = {
-            let mut state = self
-                .failure_watchers
-                .lock()
-                .expect("failure watchers mutex poisoned");
-            if state.is_err() {
+        let (number, watchers) = {
+            let mut outcome = self.outcome.lock().expect("outcome mutex poisoned");
+            if !matches!(*outcome, Outcome::Pending(_)) {
                 return;
             }
-            std::mem::replace(&mut *state, Err(failed))
+            // Taken under the lock: a watcher registered later gets the same number.
+            // (Read-modify-writes of one atomic are totally ordered, consistently with
+            // happens-before: a failure caused by this one gets a larger number.)
+            let number = failed.then(|| NEXT_FAILURE.fetch_add(1, Ordering::AcqRel));
+            let settled = number.map_or(Outcome::Finished, Outcome::Failed);
+            match std::mem::replace(&mut *outcome, settled) {
+                Outcome::Pending(watchers) => (number, watchers),
+                Outcome::Failed(_) | Outcome::Finished => unreachable!("settled twice"),
+            }
         };
         // A finished group drops its watchers here, outside the lock.
-        if failed {
-            for watcher in watchers.unwrap_or_default() {
-                watcher();
+        if let Some(number) = number {
+            for watcher in watchers {
+                watcher(number);
             }
         }
     }
 
     fn watch_failure(&self, watcher: FailureWatcher) {
-        let mut state = self
-            .failure_watchers
-            .lock()
-            .expect("failure watchers mutex poisoned");
-        match &mut *state {
-            Ok(pending) => pending.push(watcher),
-            Err(true) => {
-                drop(state);
-                watcher();
+        let mut outcome = self.outcome.lock().expect("outcome mutex poisoned");
+        match &mut *outcome {
+            Outcome::Pending(watchers) => watchers.push(watcher),
+            Outcome::Failed(number) => {
+                let number = *number;
+                drop(outcome);
+                watcher(number);
             }
-            Err(false) => {}
+            Outcome::Finished => {}
+        }
+    }
+
+    fn failure_order(&self) -> Option<u64> {
+        match *self.outcome.lock().expect("outcome mutex poisoned") {
+            Outcome::Failed(number) => Some(number),
+            Outcome::Pending(_) | Outcome::Finished => None,
         }
     }
 
@@ -346,6 +379,20 @@ impl<T: ScheduleTypes> GroupCore<T> {
     pub(crate) fn fail(&self, error: ScheduleError) {
         self.cancel();
         self.completion.complete(Err(T::from_schedule_error(error)));
+    }
+
+    /// Runs `drive`, which drives units of the group on a thread of the scheduler.
+    ///
+    /// A task or continuation that panics fails its unit ([`GroupCore::run_unit`]
+    /// catches the panic). A panic that escapes the scheduler's own code anyway, from
+    /// user code it runs outside any step (a `Drop` impl of a value the group lets
+    /// go of, or [`ScheduleTypes::from_schedule_error`]), would leave the unit, and so
+    /// the group, never done: it fails the group with
+    /// [`ScheduleError::TaskGroupThreadPanicked`] instead.
+    pub(crate) fn guard(&self, drive: impl FnOnce()) {
+        if catch_unwind(AssertUnwindSafe(drive)).is_err() {
+            self.fail(ScheduleError::TaskGroupThreadPanicked);
+        }
     }
 
     /// Stops the group: every later step reports `Cancelled`, and parked units are
@@ -486,11 +533,14 @@ impl<T: ScheduleTypes> GroupCore<T> {
                         .first_failed
                         .compare_exchange(NO_TASK, task_id, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok();
-                    self.cancel();
                     if first {
-                        // Now, not once the task instances still running end.
+                        // Now, not once the task instances still running end; and
+                        // before cancelling, so that a failure the cancellation brings
+                        // about (elsewhere, once this group lets go of what it held)
+                        // is recorded after this one.
                         self.completion.task_failed();
                     }
+                    self.cancel();
                 }
                 self.results.lock().expect("results mutex poisoned")[task_id] = Some(result);
                 if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -630,14 +680,16 @@ impl<T: ScheduleTypes> AsyncGroup<T> {
         let on_own_lane = lane.is_none();
         let lane = lane.unwrap_or_else(|| Lane::for_hint(self.core.hint(unit)));
         let driver = Arc::clone(self);
-        self.executor
-            .submit(lane, Box::new(move || driver.drive(unit, on_own_lane)));
+        self.executor.submit(
+            lane,
+            Box::new(move || driver.core.guard(|| driver.drive(unit, on_own_lane))),
+        );
     }
 
     /// Runs steps of `unit`. Consecutive `Continue` steps run in place, up to the
     /// executor's budget, but only on the unit's own lane: the step after the one a
     /// `Yield` moved to the IO lane goes back to its own lane.
-    fn drive(self: Arc<Self>, unit: Unit, on_own_lane: bool) {
+    fn drive(self: &Arc<Self>, unit: Unit, on_own_lane: bool) {
         let mut budget = if on_own_lane {
             self.executor.inline_continue_budget()
         } else {

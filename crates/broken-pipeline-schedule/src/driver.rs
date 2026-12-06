@@ -23,7 +23,8 @@ use crate::traits::{ScheduleError, ScheduleTypes};
 /// of any group to fail, or a group ending without finishing otherwise (for example
 /// `Cancelled`), whichever comes first. A failure that follows it, often caused by it
 /// (a backend that sees the query failing, say), is not reported in its place, even if
-/// its group ends first. A backend that fails while other groups run cancels the group
+/// its group ends first, or the first failure occurred in a group that `scheduler` was
+/// still starting. A backend that fails while other groups run cancels the group
 /// being waited for at the time (which may be blocked on the data that backend was to
 /// deliver); the backend's result is returned, not that of the group it cancelled.
 /// Either way, the backends still running are cancelled and waited for before
@@ -181,14 +182,30 @@ impl CancellationToken {
 /// Identifies a group of one run: its backends and the groups it waits for.
 type GroupId = usize;
 
-/// The group of the run's first failure, and the group to cancel when a backend fails.
+/// A failure of one of the run's groups: its number in the order failures were
+/// recorded (see [`TaskGroupHandle::on_failure`]), and the group.
+type Failure = (u64, GroupId);
+
+/// The run's first failure, and the group to cancel when a backend fails.
 struct Watch<T: ScheduleTypes> {
-    /// Recorded the moment a task of the group fails (not once its other task instances
-    /// end), or when it ends without finishing otherwise. A failure caused by an
-    /// earlier one is thus recorded after it, even if its group ends first, and so is
-    /// a group the run cancels because another one failed.
-    first_failure: Option<GroupId>,
+    /// The failure with the smallest number the run was told of so far. A group's
+    /// failure is numbered the moment a task of it fails (not once its other task
+    /// instances end), or when it ends without finishing otherwise. A failure caused
+    /// by an earlier one thus has a larger number, even if its group ends first, and
+    /// so does a group the run cancels because another one failed. A failure the run
+    /// learns of late (one that occurred while its group was being started, before
+    /// the run could watch it) replaces a later one recorded here already.
+    first_failure: Option<Failure>,
     current: Option<Canceller<T>>,
+}
+
+impl<T: ScheduleTypes> Watch<T> {
+    /// Keeps `failure` if it occurred before the first failure known so far.
+    fn record(&mut self, failure: Failure) {
+        if self.first_failure.is_none_or(|first| failure.0 < first.0) {
+            self.first_failure = Some(failure);
+        }
+    }
 }
 
 /// One run: its backends, and what stops it.
@@ -223,16 +240,16 @@ impl<T: ScheduleTypes> Run<T> {
     }
 
     /// Records the group's failure, once it is known, as the run's first failure unless
-    /// one was recorded already; a backend's failure also cancels the group the run
-    /// waits for. Returns the group's id.
+    /// one recorded already occurred before it; a backend's failure also cancels the
+    /// group the run waits for. Returns the group's id.
     fn watch(&mut self, handle: &TaskGroupHandle<T>, backend: bool) -> GroupId {
         let id = self.next_group;
         self.next_group += 1;
         let watch = Arc::clone(&self.watch);
-        handle.on_failure(move || {
+        handle.on_failure(move |number| {
             let current = {
                 let mut watch = watch.lock().expect("watch mutex poisoned");
-                watch.first_failure.get_or_insert(id);
+                watch.record((number, id));
                 if backend {
                     watch.current.clone()
                 } else {
@@ -288,12 +305,7 @@ impl<T: ScheduleTypes> Run<T> {
         id: GroupId,
         status: BpResult<TaskStatus, T>,
     ) -> Option<BpResult<TaskStatus, T>> {
-        let first_failure = self
-            .watch
-            .lock()
-            .expect("watch mutex poisoned")
-            .first_failure;
-        if let Some(failed) = first_failure.filter(|&failed| failed != id) {
+        if let Some((_, failed)) = self.first_failure().filter(|&(_, failed)| failed != id) {
             if let Some(index) = self.backends.iter().position(|(id, _)| *id == failed) {
                 // Its other task instances may still run, but it cancelled them when it
                 // failed: this waits for their running steps at most.
@@ -307,6 +319,22 @@ impl<T: ScheduleTypes> Run<T> {
             return Some(Ok(TaskStatus::Cancelled));
         }
         None
+    }
+
+    /// The run's first failure so far, once the group it waited for ended.
+    ///
+    /// That group told the run of its own failure before it ended. A backend still
+    /// running numbers its failure an instant before it tells the run, so a backend
+    /// that failed first may not have told it yet: the backends are asked too.
+    fn first_failure(&self) -> Option<Failure> {
+        // No thread takes the watch's lock while holding a group's: this nests fine.
+        let mut watch = self.watch.lock().expect("watch mutex poisoned");
+        for (id, handle) in &self.backends {
+            if let Some(number) = handle.failure_order() {
+                watch.record((number, *id));
+            }
+        }
+        watch.first_failure
     }
 
     /// Waits, in start order, for the backends started at `first` or later; returns

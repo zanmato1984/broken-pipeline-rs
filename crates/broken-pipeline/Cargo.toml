@@ -22,8 +22,8 @@ send = []
 arrow = ["dep:arrow-array", "dep:arrow-schema"]
 
 [dependencies]
-arrow-array = { version = "58", optional = true }
-arrow-schema = { version = "58", optional = true }
+arrow-array = { version = "60.2", optional = true }
+arrow-schema = { version = "60.2", optional = true }
 
 [[test]]
 name = "arrow_traits_tests"

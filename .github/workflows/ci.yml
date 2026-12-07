@@ -71,20 +71,20 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   msrv:
-    name: rust 1.85 (MSRV)
+    name: rust 1.88 (MSRV)
     runs-on: ubuntu-latest
     env:
       # rust-toolchain.toml pins `stable` and would win over a mere `rustup default`.
-      RUSTUP_TOOLCHAIN: "1.85"
+      RUSTUP_TOOLCHAIN: "1.88"
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.85
+        uses: dtolnay/rust-toolchain@1.88
 
       - name: Check the toolchain in use
-        run: rustc --version | grep -F 'rustc 1.85.'
+        run: rustc --version | grep -F 'rustc 1.88.'
 
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2

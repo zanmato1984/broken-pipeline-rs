@@ -3,6 +3,16 @@
 All notable changes to this workspace are recorded here. Both crates share one
 version. Releases are tagged on GitHub; neither crate is published to crates.io.
 
+## Unreleased
+
+### Changed
+
+- Both crates depend on Arrow 60.2 (`arrow-array` and `arrow-schema` `"60.2"`, was
+  `"58"`). The Arrow binding's `Batch` and `Error` are Arrow 60's `RecordBatch` and
+  `ArrowError`, so a host that uses the binding needs Arrow 60 too.
+- The minimum supported Rust version is 1.88 (was 1.85), that of Arrow 60. The MSRV
+  CI job runs Rust 1.88.
+
 ## 0.2.0 (2026-12-05)
 
 Broken Pipeline lets any host, new or existing, adopt pipelined, non-blocking execution

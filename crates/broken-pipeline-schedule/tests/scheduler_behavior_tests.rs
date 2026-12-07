@@ -1178,7 +1178,7 @@ fn a_pipe_shared_by_two_channels_runs_on_every_scheduler() {
             self.total.fetch_add(batch, Ordering::SeqCst);
             let mut batches = self.batches.lock().unwrap();
             batches[lane] += 1;
-            if batches[lane] % 7 == 0 {
+            if batches[lane].is_multiple_of(7) {
                 let resumer = ctx.make_resumer()?;
                 let waker = Arc::clone(&resumer);
                 thread::spawn(move || {

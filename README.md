@@ -171,7 +171,7 @@ cargo run -p broken-pipeline-schedule --example union_all --no-default-features
 
 ## Build and test
 
-The minimum supported Rust version is 1.85 (that of the Arrow crates). From the
+The minimum supported Rust version is 1.88 (that of the Arrow crates). From the
 repository root:
 
 ```bash

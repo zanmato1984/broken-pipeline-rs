@@ -13,6 +13,15 @@ version. Releases are tagged on GitHub; neither crate is published to crates.io.
 - The minimum supported Rust version is 1.88 (was 1.85), that of Arrow 60. The MSRV
   CI job runs Rust 1.88.
 
+### Added
+
+- Regression tests for Arrow `RecordBatch` transport (`arrow_compat_tests.rs`): nullable
+  `Int32` and `Utf8` batches, sliced at nonzero offsets, including an empty slice and
+  one whose validity is not byte-aligned, pass through a compiled source, pipe and sink,
+  ending with `Finished(Some(batch))` or with a separate `Finished(None)`. The sink gets
+  every batch once, in order, as the same `Arc` over the same buffers, with the values
+  and null counts of the slice.
+
 ## 0.2.0 (2026-12-05)
 
 Broken Pipeline lets any host, new or existing, adopt pipelined, non-blocking execution

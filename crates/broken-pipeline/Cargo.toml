@@ -30,6 +30,10 @@ name = "arrow_traits_tests"
 required-features = ["arrow"]
 
 [[test]]
+name = "arrow_compat_tests"
+required-features = ["arrow"]
+
+[[test]]
 name = "parallel_tests"
 required-features = ["send"]
 

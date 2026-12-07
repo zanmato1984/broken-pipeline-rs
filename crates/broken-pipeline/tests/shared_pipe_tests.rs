@@ -230,7 +230,7 @@ impl SinkOperator<TestTypes> for RecordingSink {
         let batches = &mut lanes[thread_id];
         if let Some(batch) = input {
             batches.push(batch);
-            if batches.len() % 3 == 0 {
+            if batches.len().is_multiple_of(3) {
                 return Ok(OpOutput::Blocked(Arc::new(TestResumer::default())));
             }
         }

@@ -17,7 +17,7 @@ default = ["arrow"]
 arrow = ["dep:arrow-schema", "broken-pipeline/arrow"]
 
 [dependencies]
-arrow-schema = { version = "58", optional = true }
+arrow-schema = { version = "60.2", optional = true }
 # The schedulers run tasks on several threads, so they need the `Send + Sync` bounds.
 broken-pipeline = { path = "../broken-pipeline", default-features = false, features = ["send"] }
 

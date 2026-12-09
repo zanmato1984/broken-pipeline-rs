@@ -3,26 +3,10 @@
 All notable changes to this workspace are recorded here. Both crates share one
 version. Releases are tagged on GitHub; neither crate is published to crates.io.
 
-## Unreleased
+## 0.2.0 (2026-12-09)
 
-### Changed
-
-- Both crates depend on Arrow 60.2 (`arrow-array` and `arrow-schema` `"60.2"`, was
-  `"58"`). The Arrow binding's `Batch` and `Error` are Arrow 60's `RecordBatch` and
-  `ArrowError`, so a host that uses the binding needs Arrow 60 too.
-- The minimum supported Rust version is 1.88 (was 1.85), that of Arrow 60. The MSRV
-  CI job runs Rust 1.88.
-
-### Added
-
-- Regression tests for Arrow `RecordBatch` transport (`arrow_compat_tests.rs`): nullable
-  `Int32` and `Utf8` batches, sliced at nonzero offsets, including an empty slice and
-  one whose validity is not byte-aligned, pass through a compiled source, pipe and sink,
-  ending with `Finished(Some(batch))` or with a separate `Finished(None)`. The sink gets
-  every batch once, in order, as the same `Arc` over the same buffers, with the values
-  and null counts of the slice.
-
-## 0.2.0 (2026-12-05)
+First tagged on 2026-12-05 at `842df7c`; tagged again on 2026-12-09 to include Arrow 60.2,
+the Rust 1.88 minimum and the `RecordBatch` transport tests.
 
 Broken Pipeline lets any host, new or existing, adopt pipelined, non-blocking execution
 without reshaping its scheduler, threading model or async model. This release states
@@ -55,7 +39,7 @@ protocol under four very different host models, not a component to adopt.
 - Channels in stages built from implicit sources reported the wrong input id.
 - A blocked task waited on the same resumer more than once when several channels
   blocked on it.
-- The MSRV CI job tested the stable toolchain; it now runs Rust 1.85.
+- The MSRV CI job tested the stable toolchain; it now runs Rust 1.88, the MSRV.
 - Every `PipeExec` step cloned the one `Arc` all lanes share (to tag the context with
   the channel's input id), so lanes contended on its reference count and 8 lanes
   moved fewer batches in total than one. The tagged context is now kept per lane and
@@ -82,6 +66,10 @@ protocol under four very different host models, not a component to adopt.
 
 ### Changed
 
+- Both crates depend on Arrow 60.2 (`arrow-array` and `arrow-schema` `"60.2"`, was
+  `"58"`). The Arrow binding's `Batch` and `Error` are Arrow 60's `RecordBatch` and
+  `ArrowError`, so a host that uses the binding needs Arrow 60 too.
+- The minimum supported Rust version is 1.88 (was 1.85), that of Arrow 60.
 - The core's `Send + Sync` bounds (operator traits, `Resumer`, `Awaiter`, the resumer
   and awaiter factories, task and continuation functions, `PipelineTypes::Context`)
   are now `MaybeSend + MaybeSync`. These are `Send` / `Sync` with the new `send`
@@ -158,3 +146,9 @@ protocol under four very different host models, not a component to adopt.
   `run_pipeline_with` with frontends, feeding backends, random failures and cancels.
   `BP_RANDOMIZED_SEEDS` runs more seeds.
 - The docs state that a backend must end on its own (`run_pipeline` waits for it).
+- Regression tests for Arrow `RecordBatch` transport (`arrow_compat_tests.rs`): nullable
+  `Int32` and `Utf8` batches, sliced at nonzero offsets, including an empty slice and
+  one whose validity is not byte-aligned, pass through a compiled source, pipe and sink,
+  ending with `Finished(Some(batch))` or with a separate `Finished(None)`. The sink gets
+  every batch once, in order, as the same `Arc` over the same buffers, with the values
+  and null counts of the slice.

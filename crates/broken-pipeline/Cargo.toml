@@ -41,3 +41,7 @@ required-features = ["send"]
 name = "lane_scaling"
 harness = false
 required-features = ["send"]
+
+[[bench]]
+name = "setup"
+harness = false

@@ -30,12 +30,11 @@
 //! roots a later stage run in both. Such a pipe is drained only in the last of those
 //! stages ([`Pipelinexe::drains`]).
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::compile::arc_id;
+use crate::arc_map::{arc_id, ArcMap};
 use crate::operator::{OpOutput, SharedPipeOp, SharedSinkOp, SharedSourceOp};
 use crate::pipeline::PipelineChannel;
 use crate::task::{SharedResumer, Task, TaskContext, TaskGroup, TaskStatus};
@@ -565,8 +564,10 @@ struct PipeLayout {
 
 impl PipeLayout {
     fn new<T: PipelineTypes>(channels: &[PipelineChannel<T>]) -> Self {
-        let mut index_of = HashMap::<usize, usize>::new();
-        let mut inputs = Vec::<HashSet<(bool, usize)>>::new();
+        let mut index_of = ArcMap::<usize>::default();
+        // Per distinct pipe: what feeds it. `None` is a channel's source, which no other
+        // channel shares; `Some` is the pipe before it.
+        let mut inputs = Vec::<Vec<Option<usize>>>::new();
         let mut num_channels = Vec::<usize>::new();
         let ids = channels
             .iter()
@@ -574,16 +575,16 @@ impl PipeLayout {
                 let pipes = channel.pipes();
                 (0..pipes.len())
                     .map(|position| {
-                        let id = *index_of.entry(arc_id(&pipes[position])).or_insert_with(|| {
-                            inputs.push(HashSet::new());
+                        let id = *index_of.get_or_insert_with(arc_id(&pipes[position]), || {
+                            inputs.push(Vec::new());
                             num_channels.push(0);
                             inputs.len() - 1
                         });
                         num_channels[id] += 1;
-                        inputs[id].insert(match position {
-                            0 => (true, arc_id(channel.source())),
-                            _ => (false, arc_id(&pipes[position - 1])),
-                        });
+                        let input = position.checked_sub(1).map(|before| arc_id(&pipes[before]));
+                        if input.is_none() || !inputs[id].contains(&input) {
+                            inputs[id].push(input);
+                        }
                         id
                     })
                     .collect::<Vec<_>>()
@@ -602,7 +603,7 @@ impl PipeLayout {
         Self {
             ids,
             shared,
-            num_inputs: inputs.iter().map(HashSet::len).collect(),
+            num_inputs: inputs.iter().map(Vec::len).collect(),
         }
     }
 }

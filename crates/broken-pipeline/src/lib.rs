@@ -117,6 +117,7 @@
 // Without the `arrow` feature there is no `traits::arrow` to link to; link to `traits`.
 #![cfg_attr(not(feature = "arrow"), doc = "[`traits::arrow`]: traits")]
 
+mod arc_map;
 pub mod compile;
 pub mod guide;
 pub mod operator;

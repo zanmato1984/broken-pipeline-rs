@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use crate::arc_map::{arc_id, ArcMap};
 use crate::operator::{OpOutput, SharedPipeOp, SharedSinkOp, SharedSourceOp};
 use crate::pipeline::PipelineChannel;
-use crate::task::{SharedResumer, Task, TaskContext, TaskGroup, TaskStatus};
+use crate::task::{SharedResumer, Task, TaskContext, TaskGroup, TaskHint, TaskStatus};
 use crate::types::{BpResult, PipelineTypes, TaskId, ThreadId};
 
 /// Frontend/backend task groups contributed by one channel source.
@@ -76,7 +76,7 @@ impl<T: PipelineTypes> Clone for SinkExec<T> {
 
 /// One compiled pipeline stage: a set of channels sharing the pipeline sink.
 pub struct Pipelinexe<T: PipelineTypes> {
-    name: String,
+    name: Arc<str>,
     channels: Vec<PipelineChannel<T>>,
     implicit_sources: Vec<SharedSourceOp<T>>,
     /// Per channel and pipe position: whether this stage drains the pipe.
@@ -100,7 +100,7 @@ impl<T: PipelineTypes> Clone for Pipelinexe<T> {
 
 impl<T: PipelineTypes> Pipelinexe<T> {
     pub(crate) fn new(
-        name: String,
+        name: Arc<str>,
         channels: Vec<PipelineChannel<T>>,
         implicit_sources: Vec<SharedSourceOp<T>>,
         drains: Vec<Vec<bool>>,
@@ -163,19 +163,22 @@ impl<T: PipelineTypes> Pipelinexe<T> {
     ///
     /// Each call returns an independent runtime with its own per-task state.
     pub fn pipe_exec(&self) -> PipeExec<T> {
-        PipeExec::new(
-            self.name.clone(),
-            self.channels.clone(),
-            &self.drains,
-            Arc::clone(&self.sink),
-            self.dop,
-        )
+        PipeExec {
+            name: Arc::clone(&self.name),
+            dop: self.dop,
+            exec: Arc::new(ExecState::new(
+                &self.channels,
+                &self.drains,
+                &self.sink,
+                self.dop,
+            )),
+        }
     }
 }
 
 /// A compiled pipeline: ordered stages plus the sink's frontend/backend task groups.
 pub struct PipelineExec<T: PipelineTypes> {
-    name: String,
+    name: Arc<str>,
     sink: SinkExec<T>,
     pipelinexes: Vec<Pipelinexe<T>>,
     dop: usize,
@@ -194,7 +197,7 @@ impl<T: PipelineTypes> Clone for PipelineExec<T> {
 
 impl<T: PipelineTypes> PipelineExec<T> {
     pub(crate) fn new(
-        name: String,
+        name: Arc<str>,
         sink: SinkExec<T>,
         pipelinexes: Vec<Pipelinexe<T>>,
         dop: usize,
@@ -246,7 +249,7 @@ impl<T: PipelineTypes> PipelineExec<T> {
 /// the lane the scheduler picked for it. A channel waits while another channel has
 /// output pending in a pipe they share (see the module docs on shared pipes).
 pub struct PipeExec<T: PipelineTypes> {
-    name: String,
+    name: Arc<str>,
     dop: usize,
     exec: Arc<ExecState<T>>,
 }
@@ -262,20 +265,6 @@ impl<T: PipelineTypes> Clone for PipeExec<T> {
 }
 
 impl<T: PipelineTypes> PipeExec<T> {
-    pub(crate) fn new(
-        name: String,
-        channels: Vec<PipelineChannel<T>>,
-        drains: &[Vec<bool>],
-        sink: SharedSinkOp<T>,
-        dop: usize,
-    ) -> Self {
-        Self {
-            name,
-            dop,
-            exec: Arc::new(ExecState::new(channels, drains, sink, dop)),
-        }
-    }
-
     /// Name of the stage this runtime executes (also the name of its task group).
     pub fn name(&self) -> &str {
         &self.name
@@ -292,10 +281,12 @@ impl<T: PipelineTypes> PipeExec<T> {
         T: 'static,
     {
         let exec = self.clone();
-        let task = Task::new(self.name.clone(), move |ctx, task_id| {
-            exec.step(ctx, task_id)
-        });
-        TaskGroup::new(self.name.clone(), task, self.dop)
+        let task = Task::named(
+            Arc::clone(&self.name),
+            move |ctx: &TaskContext<T>, task_id| exec.step(ctx, task_id),
+            TaskHint::default(),
+        );
+        TaskGroup::named(Arc::clone(&self.name), task, self.dop)
     }
 
     /// Runs one small step of task instance `task_id`.
@@ -311,8 +302,6 @@ impl<T: PipelineTypes> PipeExec<T> {
 
 struct ExecState<T: PipelineTypes> {
     channels: Vec<ChannelRuntime<T>>,
-    /// Per channel: the distinct pipes it shares with another channel.
-    shared_pipes: Vec<Vec<usize>>,
     /// Per-task-instance state. Only task instance `i` ever locks `tasks[i]`, so the
     /// locks are uncontended under a contract-abiding scheduler; padding keeps lanes
     /// from sharing cache lines.
@@ -322,46 +311,81 @@ struct ExecState<T: PipelineTypes> {
 
 impl<T: PipelineTypes> ExecState<T> {
     fn new(
-        channels: Vec<PipelineChannel<T>>,
+        channels: &[PipelineChannel<T>],
         drains: &[Vec<bool>],
-        sink: SharedSinkOp<T>,
+        sink: &SharedSinkOp<T>,
         dop: usize,
     ) -> Self {
-        let layout = PipeLayout::new(&channels);
+        // Number the stage's distinct pipes and count their inputs. A pipe's inputs are
+        // the channels that start with it and the distinct pipes before it. Channels
+        // that share a pipe share every pipe after it, so the first channel to list a
+        // pipe is also the one that counts it as an input of the next pipe.
+        let mut ids = ArcMap::<usize>::default();
+        let mut uses = Vec::<PipeUse>::new();
+        for channel in channels {
+            let mut new_input = true;
+            for pipe in channel.pipes() {
+                let next = uses.len();
+                let id = *ids.get_or_insert_with(arc_id(pipe), || next);
+                if id == next {
+                    uses.push(PipeUse::default());
+                }
+                uses[id].channels += 1;
+                uses[id].inputs += usize::from(new_input);
+                new_input = id == next;
+            }
+        }
+        let num_pipes = uses.len();
         let channels = channels
-            .into_iter()
+            .iter()
+            .zip(drains)
             .enumerate()
-            .map(|(channel_index, channel)| {
-                let input_id = channel.input_id().unwrap_or(channel_index);
-                ChannelRuntime::new(
-                    channel_index,
-                    channel,
-                    input_id,
-                    &drains[channel_index],
-                    Arc::clone(&sink),
-                    &layout,
-                )
+            .map(|(index, (channel, drains))| {
+                let pipes = channel
+                    .pipes()
+                    .iter()
+                    .zip(drains)
+                    .map(|(pipe, &drains)| {
+                        let id = *ids.get(arc_id(pipe)).expect("numbered above");
+                        PipeRuntime {
+                            has_drain: drains && pipe.has_drain(),
+                            pipe: Arc::clone(pipe),
+                            id,
+                            shared: uses[id].channels > 1,
+                            num_inputs: uses[id].inputs,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                ChannelRuntime {
+                    index,
+                    input_id: channel.input_id().unwrap_or(index),
+                    source: Arc::clone(channel.source()),
+                    shares_pipes: pipes.iter().any(|pipe| pipe.shared),
+                    pipes,
+                    sink: Arc::clone(sink),
+                }
             })
             .collect::<Vec<_>>();
-        let num_pipes = layout.num_inputs.len();
         let tasks = (0..dop)
             .map(|_| CachePadded(Mutex::new(TaskLocal::new(channels.len(), num_pipes))))
             .collect();
 
         Self {
             channels,
-            shared_pipes: layout.shared,
             tasks,
             cancelled: AtomicBool::new(false),
         }
     }
 
-    /// Whether `channel_id` may run on a lane: no other channel has output pending in a
+    /// Whether `channel` may run on a lane: no other channel has output pending in a
     /// pipe they share.
-    fn may_run(&self, channel_id: usize, pipes: &LanePipes) -> bool {
-        self.shared_pipes[channel_id]
-            .iter()
-            .all(|&pipe| pipes.holders[pipe].is_none_or(|holder| holder == channel_id))
+    fn may_run(channel: &ChannelRuntime<T>, pipes: &[LanePipe]) -> bool {
+        !channel.shares_pipes
+            || channel.pipes.iter().filter(|pipe| pipe.shared).all(|pipe| {
+                pipes[pipe.id]
+                    .holder
+                    .is_none_or(|holder| holder == channel.index)
+            })
     }
 
     fn step(&self, ctx: &TaskContext<T>, task_id: TaskId) -> BpResult<TaskStatus, T> {
@@ -392,13 +416,15 @@ impl<T: PipelineTypes> ExecState<T> {
         // before ordinary channel scanning resumes.
         let first_channel = local.yielded_channel.take().unwrap_or(0);
         for channel_id in first_channel..self.channels.len() {
-            if local.finished[channel_id] {
+            let channel = &self.channels[channel_id];
+            let lane = &mut local.channels[channel_id];
+            if lane.finished {
                 continue;
             }
 
-            if let Some(resumer) = local.resumers[channel_id].as_ref() {
+            if let Some(resumer) = lane.resumer.as_ref() {
                 if resumer.is_resumed() {
-                    local.resumers[channel_id] = None;
+                    lane.resumer = None;
                 } else {
                     push_unique(&mut blocked_resumers, resumer);
                     all_finished = false;
@@ -407,19 +433,18 @@ impl<T: PipelineTypes> ExecState<T> {
             }
 
             // Another channel has output pending in a pipe this one shares: it goes first.
-            if !self.may_run(channel_id, &local.pipes) {
+            if !Self::may_run(channel, &local.pipes) {
                 all_finished = false;
                 continue;
             }
 
             // Operators see the channel's input id; the tagged context is kept per lane
             // and channel, so a step does not touch the reference count all lanes share.
-            let channel = &self.channels[channel_id];
-            let input_ctx = ctx.tagged(channel.input_id, &mut local.contexts[channel_id]);
+            let input_ctx = ctx.tagged(channel.input_id, &mut lane.context);
             let out = match channel.step(
                 input_ctx,
                 thread_id,
-                &mut local.channels[channel_id],
+                &mut lane.progress,
                 &mut local.pipes,
                 &self.cancelled,
             ) {
@@ -435,13 +460,13 @@ impl<T: PipelineTypes> ExecState<T> {
                     batch.is_none(),
                     "channel finished output must not carry a batch"
                 );
-                local.finished[channel_id] = true;
+                lane.finished = true;
             } else {
                 all_finished = false;
             }
 
             if let OpOutput::Blocked(resumer) = &out {
-                local.resumers[channel_id] = Some(Arc::clone(resumer));
+                lane.resumer = Some(Arc::clone(resumer));
                 push_unique(&mut blocked_resumers, resumer);
             } else {
                 all_unfinished_blocked = false;
@@ -517,95 +542,56 @@ impl<V> std::ops::Deref for CachePadded<V> {
 
 /// State owned by one task instance.
 struct TaskLocal<T: PipelineTypes> {
-    finished: Vec<bool>,
-    resumers: Vec<Option<SharedResumer>>,
     yielded_channel: Option<usize>,
-    channels: Vec<ChannelLocal>,
-    /// Per channel: the step's context tagged with the channel's input id.
-    contexts: Vec<Option<TaskContext<T>>>,
-    pipes: LanePipes,
+    channels: Vec<LaneChannel<T>>,
+    /// Per distinct pipe of the stage ([`PipeRuntime::id`]).
+    pipes: Vec<LanePipe>,
 }
 
 impl<T: PipelineTypes> TaskLocal<T> {
     fn new(num_channels: usize, num_pipes: usize) -> Self {
         Self {
-            finished: vec![false; num_channels],
-            resumers: vec![None; num_channels],
             yielded_channel: None,
-            channels: (0..num_channels).map(|_| ChannelLocal::default()).collect(),
-            contexts: (0..num_channels).map(|_| None).collect(),
-            pipes: LanePipes {
-                holders: vec![None; num_pipes],
-                arrivals: vec![0; num_pipes],
-            },
+            channels: (0..num_channels)
+                .map(|_| LaneChannel {
+                    finished: false,
+                    resumer: None,
+                    context: None,
+                    progress: ChannelLocal::default(),
+                })
+                .collect(),
+            pipes: vec![LanePipe::default(); num_pipes],
         }
     }
 }
 
-/// Per-lane state of the stage's distinct pipes (indexed as in [`PipeLayout`]).
-struct LanePipes {
-    /// The channel with output pending in each shared pipe, if any.
-    holders: Vec<Option<usize>>,
-    /// How many inputs of each pipe have delivered all of their batches.
-    arrivals: Vec<usize>,
+/// One channel of a task instance.
+struct LaneChannel<T: PipelineTypes> {
+    finished: bool,
+    /// What the channel is blocked on.
+    resumer: Option<SharedResumer>,
+    /// The step's context tagged with the channel's input id.
+    context: Option<TaskContext<T>>,
+    progress: ChannelLocal,
 }
 
-/// How the channels of a stage use their pipes, some of which may be shared (see the
-/// module docs on shared pipes).
-struct PipeLayout {
-    /// `ids[channel][position]`: the pipe's index among the stage's distinct pipes.
-    ids: Vec<Vec<usize>>,
-    /// Per channel: the distinct pipes it shares with another channel.
-    shared: Vec<Vec<usize>>,
-    /// Per distinct pipe: how many distinct inputs (a channel's source, or the pipe
-    /// before it) feed it.
-    num_inputs: Vec<usize>,
+/// Per-lane state of one distinct pipe of the stage.
+#[derive(Clone, Default)]
+struct LanePipe {
+    /// The channel with output pending in the pipe, if it is shared.
+    holder: Option<usize>,
+    /// How many inputs of the pipe have delivered all of their batches.
+    arrivals: usize,
 }
 
-impl PipeLayout {
-    fn new<T: PipelineTypes>(channels: &[PipelineChannel<T>]) -> Self {
-        let mut index_of = ArcMap::<usize>::default();
-        // Per distinct pipe: what feeds it. `None` is a channel's source, which no other
-        // channel shares; `Some` is the pipe before it.
-        let mut inputs = Vec::<Vec<Option<usize>>>::new();
-        let mut num_channels = Vec::<usize>::new();
-        let ids = channels
-            .iter()
-            .map(|channel| {
-                let pipes = channel.pipes();
-                (0..pipes.len())
-                    .map(|position| {
-                        let id = *index_of.get_or_insert_with(arc_id(&pipes[position]), || {
-                            inputs.push(Vec::new());
-                            num_channels.push(0);
-                            inputs.len() - 1
-                        });
-                        num_channels[id] += 1;
-                        let input = position.checked_sub(1).map(|before| arc_id(&pipes[before]));
-                        if input.is_none() || !inputs[id].contains(&input) {
-                            inputs[id].push(input);
-                        }
-                        id
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let shared = ids
-            .iter()
-            .map(|channel_ids| {
-                channel_ids
-                    .iter()
-                    .copied()
-                    .filter(|&id| num_channels[id] > 1)
-                    .collect()
-            })
-            .collect();
-        Self {
-            ids,
-            shared,
-            num_inputs: inputs.iter().map(Vec::len).collect(),
-        }
-    }
+/// How a stage's channels use one distinct pipe, which several of them may share (see
+/// the module docs on shared pipes).
+#[derive(Default)]
+struct PipeUse {
+    /// How many channels list the pipe.
+    channels: usize,
+    /// How many distinct inputs (a channel's source, or the pipe before it) feed it.
+    inputs: usize,
 }
 
 /// Per-task-instance progress of one channel, written on every step (aligned so that
@@ -628,56 +614,33 @@ struct ChannelRuntime<T: PipelineTypes> {
     index: usize,
     input_id: usize,
     source: SharedSourceOp<T>,
-    pipes: Vec<SharedPipeOp<T>>,
+    pipes: Vec<PipeRuntime<T>>,
+    /// Whether another channel shares any of the pipes.
+    shares_pipes: bool,
     sink: SharedSinkOp<T>,
-    /// Per pipe position: the pipe's index among the stage's distinct pipes.
-    pipe_ids: Vec<usize>,
-    /// Per pipe position: whether another channel shares the pipe.
-    shared: Vec<bool>,
-    /// Per pipe position: how many inputs must arrive before the pipe is drained.
-    num_inputs: Vec<usize>,
-    /// Per pipe position: whether the pipe has a drain this stage calls.
-    has_drain: Vec<bool>,
+}
+
+/// One pipe of a channel.
+struct PipeRuntime<T: PipelineTypes> {
+    pipe: SharedPipeOp<T>,
+    /// The pipe's index among the stage's distinct pipes.
+    id: usize,
+    /// Whether another channel shares the pipe.
+    shared: bool,
+    /// How many inputs must arrive before the pipe is drained.
+    num_inputs: usize,
+    /// Whether the pipe has a drain this stage calls.
+    has_drain: bool,
 }
 
 impl<T: PipelineTypes> ChannelRuntime<T> {
-    fn new(
-        index: usize,
-        channel: PipelineChannel<T>,
-        input_id: usize,
-        drains: &[bool],
-        sink: SharedSinkOp<T>,
-        layout: &PipeLayout,
-    ) -> Self {
-        let pipe_ids = layout.ids[index].clone();
-        Self {
-            index,
-            input_id,
-            source: Arc::clone(channel.source()),
-            pipes: channel.pipes().to_vec(),
-            sink,
-            shared: pipe_ids
-                .iter()
-                .map(|id| layout.shared[index].contains(id))
-                .collect(),
-            num_inputs: pipe_ids.iter().map(|&id| layout.num_inputs[id]).collect(),
-            has_drain: channel
-                .pipes()
-                .iter()
-                .zip(drains)
-                .map(|(pipe, &drains)| drains && pipe.has_drain())
-                .collect(),
-            pipe_ids,
-        }
-    }
-
     /// One step of this channel; `input_ctx` is tagged with its input id.
     fn step(
         &self,
         input_ctx: &TaskContext<T>,
         thread_id: ThreadId,
         local: &mut ChannelLocal,
-        lane: &mut LanePipes,
+        lane: &mut [LanePipe],
         cancelled: &AtomicBool,
     ) -> BpResult<OpOutput<T::Batch>, T> {
         if cancelled.load(Ordering::Acquire) {
@@ -715,20 +678,21 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
         // them to get here; the channel finishes at the pipe otherwise.
         while local.draining < self.pipes.len() {
             let drain_id = local.draining;
+            let pipe = &self.pipes[drain_id];
             if local.arrived <= drain_id {
                 local.arrived = drain_id + 1;
-                let arrivals = &mut lane.arrivals[self.pipe_ids[drain_id]];
+                let arrivals = &mut lane[pipe.id].arrivals;
                 *arrivals += 1;
-                if *arrivals < self.num_inputs[drain_id] {
+                if *arrivals < pipe.num_inputs {
                     local.draining = self.pipes.len();
                     return Ok(OpOutput::Finished(None));
                 }
             }
-            if !self.has_drain[drain_id] {
+            if !pipe.has_drain {
                 local.draining += 1;
                 continue;
             }
-            let drain_out = self.pipes[drain_id].drain(input_ctx, thread_id)?;
+            let drain_out = pipe.pipe.drain(input_ctx, thread_id)?;
 
             if local.yielded {
                 if !matches!(drain_out, OpOutput::PipeYieldBack) {
@@ -782,13 +746,14 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
         ctx: &TaskContext<T>,
         thread_id: ThreadId,
         local: &mut ChannelLocal,
-        lane: &mut LanePipes,
+        lane: &mut [LanePipe],
         pipe_id: usize,
         mut input: Option<T::Batch>,
     ) -> BpResult<OpOutput<T::Batch>, T> {
         for index in pipe_id..self.pipes.len() {
-            let out = self.pipes[index].pipe(ctx, thread_id, input)?;
-            if self.shared[index] {
+            let pipe = &self.pipes[index];
+            let out = pipe.pipe.pipe(ctx, thread_id, input)?;
+            if pipe.shared {
                 // Output the pipe must be re-entered for holds off the other channels.
                 let pending = matches!(
                     out,
@@ -797,7 +762,7 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
                         | OpOutput::PipeYield
                         | OpOutput::PipeYieldBack
                 );
-                lane.holders[self.pipe_ids[index]] = pending.then_some(self.index);
+                lane[pipe.id].holder = pending.then_some(self.index);
             }
 
             if local.yielded {

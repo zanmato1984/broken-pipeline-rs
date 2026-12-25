@@ -344,7 +344,7 @@ where
 /// its progress in state indexed by `task_id`. A scheduler never runs the same
 /// `task_id` concurrently, but different task ids may run in parallel.
 pub struct Task<T: PipelineTypes> {
-    name: String,
+    name: Arc<str>,
     func: Arc<dyn TaskFn<T> + 'static>,
     hint: TaskHint,
 }
@@ -352,7 +352,7 @@ pub struct Task<T: PipelineTypes> {
 impl<T: PipelineTypes> Clone for Task<T> {
     fn clone(&self) -> Self {
         Self {
-            name: self.name.clone(),
+            name: Arc::clone(&self.name),
             func: Arc::clone(&self.func),
             hint: self.hint,
         }
@@ -374,7 +374,19 @@ impl<T: PipelineTypes> Task<T> {
         F: Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync + 'static,
     {
         Self {
-            name: name.into(),
+            name: name.into().into(),
+            func: Arc::new(func),
+            hint,
+        }
+    }
+
+    /// [`Task::with_hint`] sharing a name the caller keeps.
+    pub(crate) fn named<F>(name: Arc<str>, func: F, hint: TaskHint) -> Self
+    where
+        F: Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync + 'static,
+    {
+        Self {
+            name,
             func: Arc::new(func),
             hint,
         }
@@ -400,7 +412,7 @@ impl<T: PipelineTypes> Task<T> {
 /// finished successfully (merging thread-local state, finalizing shared structures,
 /// ...). It follows the same small-step protocol as [`Task`].
 pub struct Continuation<T: PipelineTypes> {
-    name: String,
+    name: Arc<str>,
     func: Arc<dyn ContinuationFn<T> + 'static>,
     hint: TaskHint,
 }
@@ -408,7 +420,7 @@ pub struct Continuation<T: PipelineTypes> {
 impl<T: PipelineTypes> Clone for Continuation<T> {
     fn clone(&self) -> Self {
         Self {
-            name: self.name.clone(),
+            name: Arc::clone(&self.name),
             func: Arc::clone(&self.func),
             hint: self.hint,
         }
@@ -430,7 +442,7 @@ impl<T: PipelineTypes> Continuation<T> {
         F: Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync + 'static,
     {
         Self {
-            name: name.into(),
+            name: name.into().into(),
             func: Arc::new(func),
             hint,
         }
@@ -454,7 +466,7 @@ impl<T: PipelineTypes> Continuation<T> {
 
 /// `num_tasks` parallel instances of one [`Task`], plus an optional [`Continuation`].
 pub struct TaskGroup<T: PipelineTypes> {
-    name: String,
+    name: Arc<str>,
     task: Task<T>,
     num_tasks: usize,
     continuation: Option<Continuation<T>>,
@@ -463,7 +475,7 @@ pub struct TaskGroup<T: PipelineTypes> {
 impl<T: PipelineTypes> Clone for TaskGroup<T> {
     fn clone(&self) -> Self {
         Self {
-            name: self.name.clone(),
+            name: Arc::clone(&self.name),
             task: self.task.clone(),
             num_tasks: self.num_tasks,
             continuation: self.continuation.clone(),
@@ -475,7 +487,17 @@ impl<T: PipelineTypes> TaskGroup<T> {
     /// Creates a group without a continuation.
     pub fn new(name: impl Into<String>, task: Task<T>, num_tasks: usize) -> Self {
         Self {
-            name: name.into(),
+            name: name.into().into(),
+            task,
+            num_tasks,
+            continuation: None,
+        }
+    }
+
+    /// [`TaskGroup::new`] sharing a name the caller keeps.
+    pub(crate) fn named(name: Arc<str>, task: Task<T>, num_tasks: usize) -> Self {
+        Self {
+            name,
             task,
             num_tasks,
             continuation: None,
@@ -490,7 +512,7 @@ impl<T: PipelineTypes> TaskGroup<T> {
         continuation: Continuation<T>,
     ) -> Self {
         Self {
-            name: name.into(),
+            name: name.into().into(),
             task,
             num_tasks,
             continuation: Some(continuation),

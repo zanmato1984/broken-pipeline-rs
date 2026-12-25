@@ -28,6 +28,10 @@ impl<V> ArcMap<V> {
         self.find(id).ok().map(|at| &self.0[at].1)
     }
 
+    pub(crate) fn get_mut(&mut self, id: usize) -> Option<&mut V> {
+        self.find(id).ok().map(|at| &mut self.0[at].1)
+    }
+
     /// Sets the value of `id` and returns the one it replaces.
     pub(crate) fn insert(&mut self, id: usize, value: V) -> Option<V> {
         match self.find(id) {
@@ -61,9 +65,11 @@ mod tests {
         assert_eq!(map.insert(10, 7), Some(20));
         assert_eq!(*map.get_or_insert_with(20, || unreachable!()), 40);
         *map.get_or_insert_with(5, || 1) += 1;
+        *map.get_mut(30).unwrap() += 1;
+        assert!(map.get_mut(40).is_none());
         assert_eq!(
             [5, 10, 20, 30, 40].map(|id| map.get(id).copied()),
-            [Some(2), Some(7), Some(40), Some(60), None]
+            [Some(2), Some(7), Some(40), Some(61), None]
         );
     }
 }

@@ -56,8 +56,7 @@ pub fn compile<T: PipelineTypes>(
     // Each gets an explicit input id, so that derived channels can inherit it.
     let mut channels = Vec::<CompiledChannel<T>>::with_capacity(pipeline.channels().len());
     let mut sources = ArcMap::<()>::default();
-    // Every pipe seen so far: the first channel listing it, and its position there.
-    let mut first_uses = ArcMap::<(usize, usize)>::default();
+    let mut pipe_infos = ArcMap::<PipeInfo>::default();
     for (index, channel) in pipeline.channels().iter().enumerate() {
         if sources.insert(arc_id(channel.source()), ()).is_some() {
             return Err(CompileError::SharedSource {
@@ -67,11 +66,16 @@ pub fn compile<T: PipelineTypes>(
         }
         let pipes = channel.pipes();
         for (position, pipe) in pipes.iter().enumerate() {
-            let first_use = *first_uses.get_or_insert_with(arc_id(pipe), || (index, position));
-            if first_use == (index, position) {
+            let (first_channel, first_position) = pipe_infos
+                .get_or_insert_with(arc_id(pipe), || PipeInfo {
+                    first_use: (index, position),
+                    implicit_channel: None,
+                    last_stage: 0,
+                })
+                .first_use;
+            if (first_channel, first_position) == (index, position) {
                 continue;
             }
-            let (first_channel, first_position) = first_use;
             if first_channel == index {
                 return Err(CompileError::PipeRepeated {
                     pipeline: pipeline.name().to_string(),
@@ -102,7 +106,6 @@ pub fn compile<T: PipelineTypes>(
     // Walk every channel, derived ones included (they are appended as found). A pipe's
     // implicit source is asked for once; its channel is fed by every channel that runs
     // the pipe.
-    let mut implicit_channel_of_pipe = ArcMap::<Option<usize>>::default();
     let mut index = 0;
     while index < channels.len() {
         let input_id = channels[index]
@@ -111,9 +114,9 @@ pub fn compile<T: PipelineTypes>(
             .expect("compiled channels have explicit input ids");
         for position in 0..channels[index].channel.pipes().len() {
             let pipe = &channels[index].channel.pipes()[position];
-            let pipe_id = arc_id(pipe);
-            let target = match implicit_channel_of_pipe.get(pipe_id) {
-                Some(target) => *target,
+            let info = pipe_infos.get_mut(arc_id(pipe)).expect(KNOWN_PIPE);
+            let target = match info.implicit_channel {
+                Some(target) => target,
                 None => {
                     let target = match pipe.implicit_source() {
                         Some(implicit_source) => {
@@ -138,7 +141,7 @@ pub fn compile<T: PipelineTypes>(
                         }
                         None => None,
                     };
-                    implicit_channel_of_pipe.insert(pipe_id, target);
+                    info.implicit_channel = Some(target);
                     target
                 }
             };
@@ -178,11 +181,10 @@ pub fn compile<T: PipelineTypes>(
 
     // A pipe that runs in several stages is drained in the last of them: draining it
     // earlier would end its stream while more input is still to come.
-    let mut last_stage = ArcMap::<usize>::default();
     for (compiled, &stage_id) in channels.iter().zip(&stages) {
         for pipe in compiled.channel.pipes() {
-            let last = last_stage.get_or_insert_with(arc_id(pipe), || stage_id);
-            *last = (*last).max(stage_id);
+            let info = pipe_infos.get_mut(arc_id(pipe)).expect(KNOWN_PIPE);
+            info.last_stage = info.last_stage.max(stage_id);
         }
     }
 
@@ -203,7 +205,7 @@ pub fn compile<T: PipelineTypes>(
                 .channel
                 .pipes()
                 .iter()
-                .map(|pipe| last_stage.get(arc_id(pipe)) == Some(&stage_id))
+                .map(|pipe| pipe_infos.get(arc_id(pipe)).expect(KNOWN_PIPE).last_stage == stage_id)
                 .collect(),
         );
         stage.channels.push(compiled.channel);
@@ -214,7 +216,7 @@ pub fn compile<T: PipelineTypes>(
         .enumerate()
         .map(|(stage_id, stage)| {
             Pipelinexe::new(
-                format!("pipelinexe{}({})", stage_id, pipeline.name()),
+                format!("pipelinexe{}({})", stage_id, pipeline.name()).into(),
                 stage.channels,
                 stage.implicit_sources,
                 stage.drains,
@@ -230,7 +232,7 @@ pub fn compile<T: PipelineTypes>(
     };
 
     Ok(PipelineExec::new(
-        pipeline.name().to_string(),
+        pipeline.shared_name(),
         sink,
         pipelinexes,
         dop,
@@ -309,6 +311,20 @@ impl fmt::Display for CompileError {
 }
 
 impl std::error::Error for CompileError {}
+
+/// Implicit sources run the pipes after their own pipe, so the pipeline's channels list
+/// every pipe there is.
+const KNOWN_PIPE: &str = "every pipe is listed by a channel of the pipeline";
+
+/// What compilation knows about one distinct pipe.
+struct PipeInfo {
+    /// The first channel listing the pipe, and its position there.
+    first_use: (usize, usize),
+    /// Once the pipe was asked for its implicit source: the channel rooted at it, if any.
+    implicit_channel: Option<Option<usize>>,
+    /// The last stage the pipe runs in.
+    last_stage: usize,
+}
 
 struct StageInfo<T: PipelineTypes> {
     implicit_sources: Vec<SharedSourceOp<T>>,

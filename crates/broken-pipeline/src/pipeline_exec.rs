@@ -34,10 +34,10 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::arc_map::{arc_id, ArcMap};
+use crate::name::Name;
 use crate::operator::{OpOutput, SharedPipeOp, SharedSinkOp, SharedSourceOp};
 use crate::pipeline::PipelineChannel;
-use crate::task::{SharedResumer, Task, TaskContext, TaskGroup, TaskHint, TaskStatus};
+use crate::task::{SharedResumer, Task, TaskContext, TaskFn, TaskGroup, TaskStatus};
 use crate::types::{BpResult, PipelineTypes, TaskId, ThreadId};
 
 /// Frontend/backend task groups contributed by one channel source.
@@ -76,12 +76,8 @@ impl<T: PipelineTypes> Clone for SinkExec<T> {
 
 /// One compiled pipeline stage: a set of channels sharing the pipeline sink.
 pub struct Pipelinexe<T: PipelineTypes> {
-    name: Arc<str>,
-    channels: Vec<PipelineChannel<T>>,
-    implicit_sources: Vec<SharedSourceOp<T>>,
-    /// Per channel and pipe position: whether this stage drains the pipe.
-    drains: Vec<Vec<bool>>,
-    sink: SharedSinkOp<T>,
+    name: Name,
+    stage: Arc<Stage<T>>,
     dop: usize,
 }
 
@@ -89,37 +85,59 @@ impl<T: PipelineTypes> Clone for Pipelinexe<T> {
     fn clone(&self) -> Self {
         Self {
             name: self.name.clone(),
-            channels: self.channels.clone(),
-            implicit_sources: self.implicit_sources.to_vec(),
-            drains: self.drains.clone(),
-            sink: Arc::clone(&self.sink),
+            stage: Arc::clone(&self.stage),
             dop: self.dop,
         }
     }
 }
 
+/// The immutable description of one stage, shared by its compiled form and every
+/// runtime started from it. It owns only the operators its channels run.
+pub(crate) struct Stage<T: PipelineTypes> {
+    pub(crate) channels: Vec<PipelineChannel<T>>,
+    /// Per channel.
+    pub(crate) runs: Vec<ChannelRun>,
+    /// Per channel and pipe position, in one vector: see [`ChannelRun::first_pipe`].
+    pub(crate) pipes: Vec<PipeRun>,
+    /// How many distinct pipes are listed by several channels of the stage.
+    pub(crate) num_shared: usize,
+    pub(crate) sink: SharedSinkOp<T>,
+}
+
+/// How a stage runs one of its channels.
+#[derive(Clone, Default)]
+pub(crate) struct ChannelRun {
+    pub(crate) stage: usize,
+    /// Whether the channel is rooted at an implicit source.
+    pub(crate) implicit: bool,
+    /// Where the channel's pipes start in [`Stage::pipes`].
+    pub(crate) first_pipe: usize,
+    /// Whether another channel of the stage shares any of the pipes.
+    pub(crate) shares_pipes: bool,
+}
+
+/// How a stage runs one pipe of a channel.
+pub(crate) struct PipeRun {
+    /// Whether this stage drains the pipe (if the pipe has a drain).
+    pub(crate) drained: bool,
+    /// The pipe's index among the stage's shared pipes, if several channels list it.
+    pub(crate) shared: Option<usize>,
+    /// How many inputs must arrive before the pipe is drained.
+    pub(crate) num_inputs: usize,
+}
+
 impl<T: PipelineTypes> Pipelinexe<T> {
-    pub(crate) fn new(
-        name: Arc<str>,
-        channels: Vec<PipelineChannel<T>>,
-        implicit_sources: Vec<SharedSourceOp<T>>,
-        drains: Vec<Vec<bool>>,
-        sink: SharedSinkOp<T>,
-        dop: usize,
-    ) -> Self {
+    pub(crate) fn new(name: Name, stage: Stage<T>, dop: usize) -> Self {
         Self {
             name,
-            channels,
-            implicit_sources,
-            drains,
-            sink,
+            stage: Arc::new(stage),
             dop,
         }
     }
 
     /// Stage name, `pipelinexe<N>(<pipeline name>)`.
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_str()
     }
 
     /// Degree of parallelism (number of task instances) of this stage.
@@ -129,7 +147,7 @@ impl<T: PipelineTypes> Pipelinexe<T> {
 
     /// Channels executed by this stage.
     pub fn channels(&self) -> &[PipelineChannel<T>] {
-        &self.channels
+        &self.stage.channels
     }
 
     /// Whether this stage drains the pipe at `position` of channel `channel` (if the
@@ -140,17 +158,20 @@ impl<T: PipelineTypes> Pipelinexe<T> {
     ///
     /// Panics if `channel` or `position` is out of range.
     pub fn drains(&self, channel: usize, position: usize) -> bool {
-        self.drains[channel][position]
+        let pipes = self.stage.channels[channel].pipes().len();
+        assert!(position < pipes, "position {position} out of range");
+        self.stage.pipes[self.stage.runs[channel].first_pipe + position].drained
     }
 
     /// Number of implicit sources owned (kept alive) by this stage.
     pub fn num_implicit_sources(&self) -> usize {
-        self.implicit_sources.len()
+        self.stage.runs.iter().filter(|run| run.implicit).count()
     }
 
     /// Frontend/backend task groups of every channel source, in channel order.
     pub fn source_execs(&self) -> Vec<SourceExec<T>> {
-        self.channels
+        self.stage
+            .channels
             .iter()
             .map(|channel| SourceExec {
                 frontend: channel.source().frontend(),
@@ -164,14 +185,8 @@ impl<T: PipelineTypes> Pipelinexe<T> {
     /// Each call returns an independent runtime with its own per-task state.
     pub fn pipe_exec(&self) -> PipeExec<T> {
         PipeExec {
-            name: Arc::clone(&self.name),
-            dop: self.dop,
-            exec: Arc::new(ExecState::new(
-                &self.channels,
-                &self.drains,
-                &self.sink,
-                self.dop,
-            )),
+            name: self.name.clone(),
+            exec: Arc::new(ExecState::new(Arc::clone(&self.stage), self.dop)),
         }
     }
 }
@@ -249,8 +264,7 @@ impl<T: PipelineTypes> PipelineExec<T> {
 /// the lane the scheduler picked for it. A channel waits while another channel has
 /// output pending in a pipe they share (see the module docs on shared pipes).
 pub struct PipeExec<T: PipelineTypes> {
-    name: Arc<str>,
-    dop: usize,
+    name: Name,
     exec: Arc<ExecState<T>>,
 }
 
@@ -258,7 +272,6 @@ impl<T: PipelineTypes> Clone for PipeExec<T> {
     fn clone(&self) -> Self {
         Self {
             name: self.name.clone(),
-            dop: self.dop,
             exec: Arc::clone(&self.exec),
         }
     }
@@ -267,12 +280,12 @@ impl<T: PipelineTypes> Clone for PipeExec<T> {
 impl<T: PipelineTypes> PipeExec<T> {
     /// Name of the stage this runtime executes (also the name of its task group).
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_str()
     }
 
     /// Number of task instances.
     pub fn dop(&self) -> usize {
-        self.dop
+        self.exec.tasks.len()
     }
 
     /// Wraps the runtime into a task group with `dop` task instances.
@@ -280,13 +293,9 @@ impl<T: PipelineTypes> PipeExec<T> {
     where
         T: 'static,
     {
-        let exec = self.clone();
-        let task = Task::named(
-            Arc::clone(&self.name),
-            move |ctx: &TaskContext<T>, task_id| exec.step(ctx, task_id),
-            TaskHint::default(),
-        );
-        TaskGroup::named(Arc::clone(&self.name), task, self.dop)
+        let exec = Arc::clone(&self.exec) as Arc<dyn TaskFn<T>>;
+        let task = Task::named(self.name.clone(), exec);
+        TaskGroup::named(self.name.clone(), task, self.dop())
     }
 
     /// Runs one small step of task instance `task_id`.
@@ -301,88 +310,48 @@ impl<T: PipelineTypes> PipeExec<T> {
 }
 
 struct ExecState<T: PipelineTypes> {
-    channels: Vec<ChannelRuntime<T>>,
-    /// Per-task-instance state. Only task instance `i` ever locks `tasks[i]`, so the
-    /// locks are uncontended under a contract-abiding scheduler; padding keeps lanes
-    /// from sharing cache lines.
-    tasks: Vec<CachePadded<Mutex<TaskLocal<T>>>>,
+    stage: Arc<Stage<T>>,
+    /// The indices in [`Stage::pipes`] of the pipes this runtime drains, ascending.
+    draining: Vec<usize>,
+    /// Per-task-instance state, created by the instance's first step. Only task instance
+    /// `i` ever locks `tasks[i]`, so the locks are uncontended under a contract-abiding
+    /// scheduler; padding keeps lanes from sharing cache lines.
+    tasks: Vec<CachePadded<Mutex<Option<TaskLocal<T>>>>>,
     cancelled: AtomicBool,
 }
 
-impl<T: PipelineTypes> ExecState<T> {
-    fn new(
-        channels: &[PipelineChannel<T>],
-        drains: &[Vec<bool>],
-        sink: &SharedSinkOp<T>,
-        dop: usize,
-    ) -> Self {
-        // Number the stage's distinct pipes and count their inputs. A pipe's inputs are
-        // the channels that start with it and the distinct pipes before it. Channels
-        // that share a pipe share every pipe after it, so the first channel to list a
-        // pipe is also the one that counts it as an input of the next pipe.
-        let mut ids = ArcMap::<usize>::default();
-        let mut uses = Vec::<PipeUse>::new();
-        for channel in channels {
-            let mut new_input = true;
-            for pipe in channel.pipes() {
-                let next = uses.len();
-                let id = *ids.get_or_insert_with(arc_id(pipe), || next);
-                if id == next {
-                    uses.push(PipeUse::default());
-                }
-                uses[id].channels += 1;
-                uses[id].inputs += usize::from(new_input);
-                new_input = id == next;
-            }
-        }
-        let num_pipes = uses.len();
-        let channels = channels
-            .iter()
-            .zip(drains)
-            .enumerate()
-            .map(|(index, (channel, drains))| {
-                let pipes = channel
-                    .pipes()
-                    .iter()
-                    .zip(drains)
-                    .map(|(pipe, &drains)| {
-                        let id = *ids.get(arc_id(pipe)).expect("numbered above");
-                        PipeRuntime {
-                            has_drain: drains && pipe.has_drain(),
-                            pipe: Arc::clone(pipe),
-                            id,
-                            shared: uses[id].channels > 1,
-                            num_inputs: uses[id].inputs,
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                ChannelRuntime {
-                    index,
-                    input_id: channel.input_id().unwrap_or(index),
-                    source: Arc::clone(channel.source()),
-                    shares_pipes: pipes.iter().any(|pipe| pipe.shared),
-                    pipes,
-                    sink: Arc::clone(sink),
-                }
-            })
-            .collect::<Vec<_>>();
-        let tasks = (0..dop)
-            .map(|_| CachePadded(Mutex::new(TaskLocal::new(channels.len(), num_pipes))))
-            .collect();
+impl<T: PipelineTypes> TaskFn<T> for ExecState<T> {
+    fn run(&self, ctx: &TaskContext<T>, task_id: TaskId) -> BpResult<TaskStatus, T> {
+        self.step(ctx, task_id)
+    }
+}
 
+impl<T: PipelineTypes> ExecState<T> {
+    fn new(stage: Arc<Stage<T>>, dop: usize) -> Self {
+        // A pipe is asked whether it has a drain when a runtime starts, not when the
+        // pipeline is compiled: the answer may depend on what earlier stages did.
+        let pipes = stage.channels.iter().flat_map(PipelineChannel::pipes);
+        let draining = pipes
+            .zip(&stage.pipes)
+            .enumerate()
+            .filter(|(_, (pipe, run))| run.drained && pipe.has_drain())
+            .map(|(index, _)| index)
+            .collect();
         Self {
-            channels,
-            tasks,
+            draining,
+            tasks: (0..dop).map(|_| CachePadded(Mutex::new(None))).collect(),
             cancelled: AtomicBool::new(false),
+            stage,
         }
     }
 
-    /// Whether `channel` may run on a lane: no other channel has output pending in a
-    /// pipe they share.
-    fn may_run(channel: &ChannelRuntime<T>, pipes: &[LanePipe]) -> bool {
-        !channel.shares_pipes
-            || channel.pipes.iter().filter(|pipe| pipe.shared).all(|pipe| {
-                pipes[pipe.id]
+    /// Whether `channel` may run on a lane: no other channel has output pending in a pipe
+    /// they share.
+    fn may_run(channel: &ChannelRuntime<'_, T>, lane: &[LanePipe]) -> bool {
+        (0..channel.pipes.len())
+            .filter_map(|position| channel.shared(position))
+            .all(|pipe| {
+                lane[pipe]
                     .holder
                     .is_none_or(|holder| holder == channel.index)
             })
@@ -405,7 +374,9 @@ impl<T: PipelineTypes> ExecState<T> {
         let mut guard = self.tasks[task_id]
             .lock()
             .expect("pipe exec task state poisoned by an operator panic");
-        let local = &mut *guard;
+        let stage = &*self.stage;
+        let num_channels = stage.channels.len();
+        let local = guard.get_or_insert_with(|| TaskLocal::new(num_channels, stage.num_shared));
 
         let mut all_finished = true;
         let mut all_unfinished_blocked = true;
@@ -415,9 +386,11 @@ impl<T: PipelineTypes> ExecState<T> {
         // Resume the channel whose callback yielded. Its yield-back ends this step
         // before ordinary channel scanning resumes.
         let first_channel = local.yielded_channel.take().unwrap_or(0);
-        for channel_id in first_channel..self.channels.len() {
-            let channel = &self.channels[channel_id];
-            let lane = &mut local.channels[channel_id];
+        for channel_id in first_channel..num_channels {
+            let lane = match channel_id {
+                0 => &mut local.first,
+                _ => &mut local.others[channel_id - 1],
+            };
             if lane.finished {
                 continue;
             }
@@ -433,27 +406,31 @@ impl<T: PipelineTypes> ExecState<T> {
             }
 
             // Another channel has output pending in a pipe this one shares: it goes first.
-            if !Self::may_run(channel, &local.pipes) {
+            let input = &stage.channels[channel_id];
+            let channel = ChannelRuntime {
+                index: channel_id,
+                source: input.source(),
+                pipes: input.pipes(),
+                run: &stage.runs[channel_id],
+                exec: self,
+            };
+            if channel.run.shares_pipes && !Self::may_run(&channel, &local.shared) {
                 all_finished = false;
                 continue;
             }
 
             // Operators see the channel's input id; the tagged context is kept per lane
             // and channel, so a step does not touch the reference count all lanes share.
-            let input_ctx = ctx.tagged(channel.input_id, &mut lane.context);
-            let out = match channel.step(
-                input_ctx,
-                thread_id,
-                &mut lane.progress,
-                &mut local.pipes,
-                &self.cancelled,
-            ) {
-                Ok(out) => out,
-                Err(error) => {
-                    self.cancelled.store(true, Ordering::Release);
-                    return Err(error);
-                }
-            };
+            let input_id = input.input_id().unwrap_or(channel_id);
+            let input_ctx = ctx.tagged(input_id, &mut lane.context);
+            let out =
+                match channel.step(input_ctx, thread_id, &mut lane.progress, &mut local.shared) {
+                    Ok(out) => out,
+                    Err(error) => {
+                        self.cancelled.store(true, Ordering::Release);
+                        return Err(error);
+                    }
+                };
 
             if let OpOutput::Finished(batch) = &out {
                 debug_assert!(
@@ -543,24 +520,20 @@ impl<V> std::ops::Deref for CachePadded<V> {
 /// State owned by one task instance.
 struct TaskLocal<T: PipelineTypes> {
     yielded_channel: Option<usize>,
-    channels: Vec<LaneChannel<T>>,
-    /// Per distinct pipe of the stage ([`PipeRuntime::id`]).
-    pipes: Vec<LanePipe>,
+    /// The first channel, in place: most stages have no other.
+    first: LaneChannel<T>,
+    others: Vec<LaneChannel<T>>,
+    /// Per shared pipe of the stage ([`PipeRun::shared`]).
+    shared: Vec<LanePipe>,
 }
 
 impl<T: PipelineTypes> TaskLocal<T> {
-    fn new(num_channels: usize, num_pipes: usize) -> Self {
+    fn new(num_channels: usize, num_shared: usize) -> Self {
         Self {
             yielded_channel: None,
-            channels: (0..num_channels)
-                .map(|_| LaneChannel {
-                    finished: false,
-                    resumer: None,
-                    context: None,
-                    progress: ChannelLocal::default(),
-                })
-                .collect(),
-            pipes: vec![LanePipe::default(); num_pipes],
+            first: LaneChannel::default(),
+            others: (1..num_channels).map(|_| LaneChannel::default()).collect(),
+            shared: vec![LanePipe::default(); num_shared],
         }
     }
 }
@@ -575,23 +548,25 @@ struct LaneChannel<T: PipelineTypes> {
     progress: ChannelLocal,
 }
 
-/// Per-lane state of one distinct pipe of the stage.
+// Not derived: the context's types need no default.
+impl<T: PipelineTypes> Default for LaneChannel<T> {
+    fn default() -> Self {
+        Self {
+            finished: false,
+            resumer: None,
+            context: None,
+            progress: ChannelLocal::default(),
+        }
+    }
+}
+
+/// Per-lane state of one pipe that several channels of the stage share.
 #[derive(Clone, Default)]
 struct LanePipe {
-    /// The channel with output pending in the pipe, if it is shared.
+    /// The channel with output pending in the pipe.
     holder: Option<usize>,
     /// How many inputs of the pipe have delivered all of their batches.
     arrivals: usize,
-}
-
-/// How a stage's channels use one distinct pipe, which several of them may share (see
-/// the module docs on shared pipes).
-#[derive(Default)]
-struct PipeUse {
-    /// How many channels list the pipe.
-    channels: usize,
-    /// How many distinct inputs (a channel's source, or the pipe before it) feed it.
-    inputs: usize,
 }
 
 /// Per-task-instance progress of one channel, written on every step (aligned so that
@@ -609,31 +584,29 @@ struct ChannelLocal {
     yielded: bool,
 }
 
-/// Immutable description of one channel, shared by all task instances.
-struct ChannelRuntime<T: PipelineTypes> {
+/// One channel of a stage, as its lanes run it.
+struct ChannelRuntime<'a, T: PipelineTypes> {
     index: usize,
-    input_id: usize,
-    source: SharedSourceOp<T>,
-    pipes: Vec<PipeRuntime<T>>,
-    /// Whether another channel shares any of the pipes.
-    shares_pipes: bool,
-    sink: SharedSinkOp<T>,
+    source: &'a SharedSourceOp<T>,
+    pipes: &'a [SharedPipeOp<T>],
+    run: &'a ChannelRun,
+    exec: &'a ExecState<T>,
 }
 
-/// One pipe of a channel.
-struct PipeRuntime<T: PipelineTypes> {
-    pipe: SharedPipeOp<T>,
-    /// The pipe's index among the stage's distinct pipes.
-    id: usize,
-    /// Whether another channel shares the pipe.
-    shared: bool,
-    /// How many inputs must arrive before the pipe is drained.
-    num_inputs: usize,
-    /// Whether the pipe has a drain this stage calls.
-    has_drain: bool,
-}
+impl<T: PipelineTypes> ChannelRuntime<'_, T> {
+    fn pipe_run(&self, position: usize) -> &PipeRun {
+        &self.exec.stage.pipes[self.run.first_pipe + position]
+    }
 
-impl<T: PipelineTypes> ChannelRuntime<T> {
+    /// The pipe's index among the lane's shared pipes, if another channel shares it.
+    fn shared(&self, position: usize) -> Option<usize> {
+        if self.run.shares_pipes {
+            self.pipe_run(position).shared
+        } else {
+            None
+        }
+    }
+
     /// One step of this channel; `input_ctx` is tagged with its input id.
     fn step(
         &self,
@@ -641,9 +614,8 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
         thread_id: ThreadId,
         local: &mut ChannelLocal,
         lane: &mut [LanePipe],
-        cancelled: &AtomicBool,
     ) -> BpResult<OpOutput<T::Batch>, T> {
-        if cancelled.load(Ordering::Acquire) {
+        if self.exec.cancelled.load(Ordering::Acquire) {
             return Ok(OpOutput::Cancelled);
         }
 
@@ -678,21 +650,27 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
         // them to get here; the channel finishes at the pipe otherwise.
         while local.draining < self.pipes.len() {
             let drain_id = local.draining;
-            let pipe = &self.pipes[drain_id];
             if local.arrived <= drain_id {
                 local.arrived = drain_id + 1;
-                let arrivals = &mut lane[pipe.id].arrivals;
-                *arrivals += 1;
-                if *arrivals < pipe.num_inputs {
-                    local.draining = self.pipes.len();
-                    return Ok(OpOutput::Finished(None));
+                // A pipe that is not shared has one input: this channel's.
+                if let Some(pipe) = self.shared(drain_id) {
+                    let arrivals = &mut lane[pipe].arrivals;
+                    *arrivals += 1;
+                    if *arrivals < self.pipe_run(drain_id).num_inputs {
+                        local.draining = self.pipes.len();
+                        return Ok(OpOutput::Finished(None));
+                    }
                 }
             }
-            if !pipe.has_drain {
+            if !self
+                .exec
+                .draining
+                .contains(&(self.run.first_pipe + drain_id))
+            {
                 local.draining += 1;
                 continue;
             }
-            let drain_out = pipe.pipe.drain(input_ctx, thread_id)?;
+            let drain_out = self.pipes[drain_id].drain(input_ctx, thread_id)?;
 
             if local.yielded {
                 if !matches!(drain_out, OpOutput::PipeYieldBack) {
@@ -750,10 +728,9 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
         pipe_id: usize,
         mut input: Option<T::Batch>,
     ) -> BpResult<OpOutput<T::Batch>, T> {
-        for index in pipe_id..self.pipes.len() {
-            let pipe = &self.pipes[index];
-            let out = pipe.pipe.pipe(ctx, thread_id, input)?;
-            if pipe.shared {
+        for (index, pipe) in self.pipes.iter().enumerate().skip(pipe_id) {
+            let out = pipe.pipe(ctx, thread_id, input)?;
+            if let Some(shared) = self.shared(index) {
                 // Output the pipe must be re-entered for holds off the other channels.
                 let pending = matches!(
                     out,
@@ -762,7 +739,7 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
                         | OpOutput::PipeYield
                         | OpOutput::PipeYieldBack
                 );
-                lane[pipe.id].holder = pending.then_some(self.index);
+                lane[shared].holder = pending.then_some(self.index);
             }
 
             if local.yielded {
@@ -809,7 +786,7 @@ impl<T: PipelineTypes> ChannelRuntime<T> {
         local: &mut ChannelLocal,
         input: Option<T::Batch>,
     ) -> BpResult<OpOutput<T::Batch>, T> {
-        match self.sink.sink(ctx, thread_id, input)? {
+        match self.exec.stage.sink.sink(ctx, thread_id, input)? {
             OpOutput::PipeSinkNeedsMore => Ok(OpOutput::PipeSinkNeedsMore),
             OpOutput::Blocked(resumer) => {
                 local.sinking = true;
@@ -862,18 +839,19 @@ impl<T: PipelineTypes> fmt::Debug for SinkExec<T> {
 /// Operators print as their names.
 impl<T: PipelineTypes> fmt::Debug for Pipelinexe<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let stage = &self.stage;
+        let implicit_sources = stage
+            .channels
+            .iter()
+            .zip(&stage.runs)
+            .filter(|(_, run)| run.implicit)
+            .map(|(channel, _)| channel.source().name())
+            .collect::<Vec<_>>();
         f.debug_struct("Pipelinexe")
             .field("name", &self.name)
-            .field("channels", &self.channels)
-            .field(
-                "implicit_sources",
-                &self
-                    .implicit_sources
-                    .iter()
-                    .map(|source| source.name())
-                    .collect::<Vec<_>>(),
-            )
-            .field("sink", &self.sink.name())
+            .field("channels", &stage.channels)
+            .field("implicit_sources", &implicit_sources)
+            .field("sink", &stage.sink.name())
             .field("dop", &self.dop)
             .finish_non_exhaustive()
     }
@@ -894,7 +872,7 @@ impl<T: PipelineTypes> fmt::Debug for PipeExec<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PipeExec")
             .field("name", &self.name)
-            .field("dop", &self.dop)
+            .field("dop", &self.dop())
             .finish_non_exhaustive()
     }
 }

@@ -13,13 +13,11 @@ pub(crate) fn arc_id<T: ?Sized>(value: &Arc<T>) -> usize {
 /// so a hash map's setup and hashing would cost more than the lookups it serves.
 pub(crate) struct ArcMap<V>(Vec<(usize, V)>);
 
-impl<V> Default for ArcMap<V> {
-    fn default() -> Self {
-        Self(Vec::new())
-    }
-}
-
 impl<V> ArcMap<V> {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
     fn find(&self, id: usize) -> Result<usize, usize> {
         self.0.binary_search_by_key(&id, |(known, _)| *known)
     }
@@ -32,17 +30,6 @@ impl<V> ArcMap<V> {
         self.find(id).ok().map(|at| &mut self.0[at].1)
     }
 
-    /// Sets the value of `id` and returns the one it replaces.
-    pub(crate) fn insert(&mut self, id: usize, value: V) -> Option<V> {
-        match self.find(id) {
-            Ok(at) => Some(std::mem::replace(&mut self.0[at].1, value)),
-            Err(at) => {
-                self.0.insert(at, (id, value));
-                None
-            }
-        }
-    }
-
     pub(crate) fn get_or_insert_with(&mut self, id: usize, value: impl FnOnce() -> V) -> &mut V {
         let at = self.find(id).unwrap_or_else(|at| {
             self.0.insert(at, (id, value()));
@@ -52,17 +39,34 @@ impl<V> ArcMap<V> {
     }
 }
 
+/// The identities seen so far, kept sorted.
+#[derive(Default)]
+pub(crate) struct ArcSet(Vec<usize>);
+
+impl ArcSet {
+    /// Whether `id` was not in the set yet.
+    pub(crate) fn insert(&mut self, id: usize) -> bool {
+        match self.0.binary_search(&id) {
+            Ok(_) => false,
+            Err(at) => {
+                self.0.insert(at, id);
+                true
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn keeps_one_value_per_id_in_any_insertion_order() {
-        let mut map = ArcMap::default();
+        let mut map = ArcMap::with_capacity(0);
         for id in [30, 10, 20] {
-            assert_eq!(map.insert(id, id * 2), None);
+            assert_eq!(*map.get_or_insert_with(id, || id * 2), id * 2);
         }
-        assert_eq!(map.insert(10, 7), Some(20));
+        *map.get_mut(10).unwrap() = 7;
         assert_eq!(*map.get_or_insert_with(20, || unreachable!()), 40);
         *map.get_or_insert_with(5, || 1) += 1;
         *map.get_mut(30).unwrap() += 1;

@@ -120,6 +120,7 @@
 mod arc_map;
 pub mod compile;
 pub mod guide;
+mod name;
 pub mod operator;
 pub mod pipeline;
 pub mod pipeline_exec;

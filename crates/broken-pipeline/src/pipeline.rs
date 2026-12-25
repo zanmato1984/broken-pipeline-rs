@@ -74,7 +74,7 @@ impl<T: PipelineTypes> PipelineChannel<T> {
 /// [`crate::PipeExec`]), and its implicit source (if any) runs in a stage after every
 /// one of them (see [`crate::compile()`]). Each channel needs its own source.
 pub struct Pipeline<T: PipelineTypes> {
-    name: String,
+    name: Arc<str>,
     channels: Vec<PipelineChannel<T>>,
     sink: SharedSinkOp<T>,
 }
@@ -82,7 +82,7 @@ pub struct Pipeline<T: PipelineTypes> {
 impl<T: PipelineTypes> Clone for Pipeline<T> {
     fn clone(&self) -> Self {
         Self {
-            name: self.name.clone(),
+            name: Arc::clone(&self.name),
             channels: self.channels.clone(),
             sink: Arc::clone(&self.sink),
         }
@@ -97,7 +97,7 @@ impl<T: PipelineTypes> Pipeline<T> {
         sink: SharedSinkOp<T>,
     ) -> Self {
         Self {
-            name: name.into(),
+            name: name.into().into(),
             channels,
             sink,
         }
@@ -106,6 +106,10 @@ impl<T: PipelineTypes> Pipeline<T> {
     /// Pipeline name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(crate) fn shared_name(&self) -> Arc<str> {
+        Arc::clone(&self.name)
     }
 
     /// The channels.

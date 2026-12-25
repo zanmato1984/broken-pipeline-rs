@@ -15,6 +15,7 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::name::Name;
 use crate::types::{BpResult, MaybeSend, MaybeSync, PipelineTypes, TaskId};
 
 /// Scheduler-owned wake-up primitive for a blocked operator.
@@ -311,11 +312,9 @@ impl Default for TaskHint {
     }
 }
 
-// Named for the same reason as `ResumerFactoryFn`: `dyn Fn(..) + MaybeSend` is not a
-// valid trait object.
-trait TaskFn<T: PipelineTypes>:
-    Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync
-{
+/// What a task runs: a function, or a stage's runtime, which needs no closure of its own.
+pub(crate) trait TaskFn<T: PipelineTypes>: MaybeSend + MaybeSync {
+    fn run(&self, ctx: &TaskContext<T>, task_id: TaskId) -> BpResult<TaskStatus, T>;
 }
 
 impl<T, F> TaskFn<T> for F
@@ -323,8 +322,13 @@ where
     T: PipelineTypes,
     F: Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync,
 {
+    fn run(&self, ctx: &TaskContext<T>, task_id: TaskId) -> BpResult<TaskStatus, T> {
+        self(ctx, task_id)
+    }
 }
 
+// Named for the same reason as `ResumerFactoryFn`: `dyn Fn(..) + MaybeSend` is not a
+// valid trait object.
 trait ContinuationFn<T: PipelineTypes>:
     Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync
 {
@@ -344,7 +348,7 @@ where
 /// its progress in state indexed by `task_id`. A scheduler never runs the same
 /// `task_id` concurrently, but different task ids may run in parallel.
 pub struct Task<T: PipelineTypes> {
-    name: String,
+    name: Name,
     func: Arc<dyn TaskFn<T> + 'static>,
     hint: TaskHint,
 }
@@ -374,20 +378,29 @@ impl<T: PipelineTypes> Task<T> {
         F: Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync + 'static,
     {
         Self {
-            name: name.into(),
+            name: name.into().into(),
             func: Arc::new(func),
             hint,
         }
     }
 
+    /// [`Task::with_hint`] sharing a name the caller keeps.
+    pub(crate) fn named(name: Name, func: Arc<dyn TaskFn<T>>) -> Self {
+        Self {
+            name,
+            func,
+            hint: TaskHint::default(),
+        }
+    }
+
     /// Runs one step of task instance `task_id`.
     pub fn run(&self, ctx: &TaskContext<T>, task_id: TaskId) -> BpResult<TaskStatus, T> {
-        (self.func)(ctx, task_id)
+        self.func.run(ctx, task_id)
     }
 
     /// Human-readable name (informational only).
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_str()
     }
 
     /// Scheduling hint.
@@ -400,7 +413,7 @@ impl<T: PipelineTypes> Task<T> {
 /// finished successfully (merging thread-local state, finalizing shared structures,
 /// ...). It follows the same small-step protocol as [`Task`].
 pub struct Continuation<T: PipelineTypes> {
-    name: String,
+    name: Name,
     func: Arc<dyn ContinuationFn<T> + 'static>,
     hint: TaskHint,
 }
@@ -430,7 +443,7 @@ impl<T: PipelineTypes> Continuation<T> {
         F: Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync + 'static,
     {
         Self {
-            name: name.into(),
+            name: name.into().into(),
             func: Arc::new(func),
             hint,
         }
@@ -443,7 +456,7 @@ impl<T: PipelineTypes> Continuation<T> {
 
     /// Human-readable name (informational only).
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_str()
     }
 
     /// Scheduling hint.
@@ -454,7 +467,7 @@ impl<T: PipelineTypes> Continuation<T> {
 
 /// `num_tasks` parallel instances of one [`Task`], plus an optional [`Continuation`].
 pub struct TaskGroup<T: PipelineTypes> {
-    name: String,
+    name: Name,
     task: Task<T>,
     num_tasks: usize,
     continuation: Option<Continuation<T>>,
@@ -475,7 +488,17 @@ impl<T: PipelineTypes> TaskGroup<T> {
     /// Creates a group without a continuation.
     pub fn new(name: impl Into<String>, task: Task<T>, num_tasks: usize) -> Self {
         Self {
-            name: name.into(),
+            name: name.into().into(),
+            task,
+            num_tasks,
+            continuation: None,
+        }
+    }
+
+    /// [`TaskGroup::new`] sharing a name the caller keeps.
+    pub(crate) fn named(name: Name, task: Task<T>, num_tasks: usize) -> Self {
+        Self {
+            name,
             task,
             num_tasks,
             continuation: None,
@@ -490,7 +513,7 @@ impl<T: PipelineTypes> TaskGroup<T> {
         continuation: Continuation<T>,
     ) -> Self {
         Self {
-            name: name.into(),
+            name: name.into().into(),
             task,
             num_tasks,
             continuation: Some(continuation),
@@ -499,7 +522,7 @@ impl<T: PipelineTypes> TaskGroup<T> {
 
     /// Human-readable name (informational only).
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_str()
     }
 
     /// The task run by every instance.

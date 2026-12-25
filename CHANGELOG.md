@@ -3,6 +3,15 @@
 All notable changes to this workspace are recorded here. Both crates share one
 version. Releases are tagged on GitHub; neither crate is published to crates.io.
 
+## Unreleased
+
+### Changed
+
+- Compiling a pipeline and starting its stages costs less, which matters to a host that
+  compiles one per request. A pipeline of one channel and two pipes goes to the heap 12
+  times from `Pipeline::new` to its task group, for any number of lanes; it was 24 times,
+  and 30 for four lanes. Nothing about when an operator is called, or how often, changes.
+
 ## 0.2.0 (2026-12-09)
 
 First tagged on 2026-12-05 at `842df7c`; tagged again on 2026-12-09 to include Arrow 60.2,

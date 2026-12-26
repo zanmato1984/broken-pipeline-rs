@@ -180,6 +180,32 @@ fn a_lane_without_a_sink_returns_its_batches() {
 }
 
 #[test]
+fn a_source_ends_before_its_last_batch_leaves_the_pipes() {
+    let log = trace_log();
+    let steps = vec![vec![out(SourcePipeHasMore(1)), out(Finished(Some(2)))]];
+    let source = shared_source(ScriptedSource::new("Source", steps, Arc::clone(&log)));
+    let twice = vec![vec![
+        out(PipeEven(10)),
+        out(SourcePipeHasMore(20)),
+        out(PipeEven(21)),
+    ]];
+    let pipe = ScriptedPipe::new("Pipe", twice, vec![], None, log);
+    let pipes = vec![shared_pipe(pipe)];
+    let ctx = test_context();
+    let mut progress = LaneProgress::default();
+    let mut seen = Vec::new();
+    loop {
+        let mut lane = ChannelLane::new(&pipes, None, &[], &mut progress);
+        match lane.pull(&ctx, 0, &source).expect("unexpected error") {
+            OpOutput::PipeEven(batch) => seen.push((batch, progress.source_ended())),
+            OpOutput::Finished(None) => break,
+            output => panic!("{output:?}"),
+        }
+    }
+    assert_eq!(seen, [(10, false), (20, true), (21, true)]);
+}
+
+#[test]
 #[should_panic(expected = "the lane must be resumed first")]
 fn a_pending_lane_takes_no_batch() {
     let log = trace_log();

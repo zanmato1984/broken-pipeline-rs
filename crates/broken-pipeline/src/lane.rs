@@ -34,6 +34,12 @@ impl LaneProgress {
     pub fn is_pending(&self) -> bool {
         self.sinking || !self.pipe_stack.is_empty()
     }
+
+    /// Whether [`ChannelLane::pull`] has read its source to the end. What the lane still
+    /// returns then comes from batches that its pipes hold.
+    pub fn source_ended(&self) -> bool {
+        self.source_done
+    }
 }
 
 /// One lane of a channel, borrowed for a step.

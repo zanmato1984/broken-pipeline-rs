@@ -12,6 +12,8 @@ version. Releases are tagged on GitHub; neither crate is published to crates.io.
   can offer it to the pipes and take the results back, without a source that waits for
   it, a compiled pipeline or a task group. `PipeExec` steps its lanes through the same
   code.
+- `LaneProgress::source_ended`: a host that reads a source through `ChannelLane::pull`
+  knows with the last batch that no other follows.
 
 ### Changed
 

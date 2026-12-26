@@ -165,6 +165,23 @@ as a task group of `dop` instances; `PipeExec::step` runs one step directly.
   return `Cancelled`. An operator panic cancels the plan the same way and then
   propagates.
 
+### One lane without the runtime: `ChannelLane`
+
+A host whose own loop has each batch in its hand, and that runs a channel on one
+thread, needs neither a source that waits for that batch nor a task group. It can keep
+the progress of a lane itself, a `LaneProgress`, and step it through a `ChannelLane`:
+
+- `offer` hands the pipes a batch, `resume` enters the operator that has more to do for
+  an earlier one (`LaneProgress::is_pending`), and `finish` drains the pipes. `pull`
+  does all of it for a lane that reads a source.
+- Without a sink, the steps return the batches of the last pipe (`PipeEven`).
+- `PipeExec` steps its lanes through the same code, so the operators see the same calls
+  in the same order.
+
+The host then keeps the contracts below itself: it runs the operators' task groups, asks
+`has_drain` when the stage starts, waits for the resumer of a `Blocked` output, and stops
+at an error. An implicit source starts a later stage, which `compile` would have made.
+
 ## Contracts
 
 Operators:

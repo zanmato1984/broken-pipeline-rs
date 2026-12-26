@@ -5,6 +5,14 @@ version. Releases are tagged on GitHub; neither crate is published to crates.io.
 
 ## Unreleased
 
+### Added
+
+- `ChannelLane` and `LaneProgress`: the step rules of `PipeExec` for one lane of a
+  channel, with the progress held by the caller. A host that has each batch in its hand
+  can offer it to the pipes and take the results back, without a source that waits for
+  it, a compiled pipeline or a task group. `PipeExec` steps its lanes through the same
+  code.
+
 ### Changed
 
 - Compiling a pipeline and starting its stages costs less, which matters to a host that

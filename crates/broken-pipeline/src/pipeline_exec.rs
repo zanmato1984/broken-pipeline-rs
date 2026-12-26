@@ -34,8 +34,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::lane::{ChannelLane, LanePipe, LaneProgress, Sharing};
 use crate::name::Name;
-use crate::operator::{OpOutput, SharedPipeOp, SharedSinkOp, SharedSourceOp};
+use crate::operator::{OpOutput, SharedSinkOp};
 use crate::pipeline::PipelineChannel;
 use crate::task::{SharedResumer, Task, TaskContext, TaskFn, TaskGroup, TaskStatus};
 use crate::types::{BpResult, PipelineTypes, TaskId, ThreadId};
@@ -345,18 +346,6 @@ impl<T: PipelineTypes> ExecState<T> {
         }
     }
 
-    /// Whether `channel` may run on a lane: no other channel has output pending in a pipe
-    /// they share.
-    fn may_run(channel: &ChannelRuntime<'_, T>, lane: &[LanePipe]) -> bool {
-        (0..channel.pipes.len())
-            .filter_map(|position| channel.shared(position))
-            .all(|pipe| {
-                lane[pipe]
-                    .holder
-                    .is_none_or(|holder| holder == channel.index)
-            })
-    }
-
     fn step(&self, ctx: &TaskContext<T>, task_id: TaskId) -> BpResult<TaskStatus, T> {
         assert!(
             task_id < self.tasks.len(),
@@ -405,16 +394,15 @@ impl<T: PipelineTypes> ExecState<T> {
                 }
             }
 
-            // Another channel has output pending in a pipe this one shares: it goes first.
             let input = &stage.channels[channel_id];
-            let channel = ChannelRuntime {
-                index: channel_id,
-                source: input.source(),
-                pipes: input.pipes(),
-                run: &stage.runs[channel_id],
-                exec: self,
-            };
-            if channel.run.shares_pipes && !Self::may_run(&channel, &local.shared) {
+            let run = &stage.runs[channel_id];
+            let sharing = run.shares_pipes.then(|| Sharing {
+                channel: channel_id,
+                runs: &stage.pipes[run.first_pipe..][..input.pipes().len()],
+                pipes: &mut local.shared,
+            });
+            // Another channel has output pending in a pipe this one shares: it goes first.
+            if sharing.as_ref().is_some_and(|sharing| !sharing.may_run()) {
                 all_finished = false;
                 continue;
             }
@@ -423,14 +411,24 @@ impl<T: PipelineTypes> ExecState<T> {
             // and channel, so a step does not touch the reference count all lanes share.
             let input_id = input.input_id().unwrap_or(channel_id);
             let input_ctx = ctx.tagged(input_id, &mut lane.context);
-            let out =
-                match channel.step(input_ctx, thread_id, &mut lane.progress, &mut local.shared) {
+            let mut channel = ChannelLane::new(
+                input.pipes(),
+                Some(&stage.sink),
+                &self.draining,
+                &mut lane.progress.0,
+            )
+            .in_stage(run.first_pipe, sharing);
+            let out = if self.cancelled.load(Ordering::Acquire) {
+                OpOutput::Cancelled
+            } else {
+                match channel.pull(input_ctx, thread_id, input.source()) {
                     Ok(out) => out,
                     Err(error) => {
                         self.cancelled.store(true, Ordering::Release);
                         return Err(error);
                     }
-                };
+                }
+            };
 
             if let OpOutput::Finished(batch) = &out {
                 debug_assert!(
@@ -545,7 +543,8 @@ struct LaneChannel<T: PipelineTypes> {
     resumer: Option<SharedResumer>,
     /// The step's context tagged with the channel's input id.
     context: Option<TaskContext<T>>,
-    progress: ChannelLocal,
+    /// Written on every step, so not on a cache line that lanes share.
+    progress: CachePadded<LaneProgress>,
 }
 
 // Not derived: the context's types need no default.
@@ -555,255 +554,8 @@ impl<T: PipelineTypes> Default for LaneChannel<T> {
             finished: false,
             resumer: None,
             context: None,
-            progress: ChannelLocal::default(),
+            progress: CachePadded(LaneProgress::default()),
         }
-    }
-}
-
-/// Per-lane state of one pipe that several channels of the stage share.
-#[derive(Clone, Default)]
-struct LanePipe {
-    /// The channel with output pending in the pipe.
-    holder: Option<usize>,
-    /// How many inputs of the pipe have delivered all of their batches.
-    arrivals: usize,
-}
-
-/// Per-task-instance progress of one channel, written on every step (aligned so that
-/// lanes do not share its cache lines).
-#[derive(Default)]
-#[repr(align(128))]
-struct ChannelLocal {
-    sinking: bool,
-    pipe_stack: Vec<usize>,
-    source_done: bool,
-    /// The pipe position being drained.
-    draining: usize,
-    /// Pipe positions `0..arrived` have been told this channel's input is complete.
-    arrived: usize,
-    yielded: bool,
-}
-
-/// One channel of a stage, as its lanes run it.
-struct ChannelRuntime<'a, T: PipelineTypes> {
-    index: usize,
-    source: &'a SharedSourceOp<T>,
-    pipes: &'a [SharedPipeOp<T>],
-    run: &'a ChannelRun,
-    exec: &'a ExecState<T>,
-}
-
-impl<T: PipelineTypes> ChannelRuntime<'_, T> {
-    fn pipe_run(&self, position: usize) -> &PipeRun {
-        &self.exec.stage.pipes[self.run.first_pipe + position]
-    }
-
-    /// The pipe's index among the lane's shared pipes, if another channel shares it.
-    fn shared(&self, position: usize) -> Option<usize> {
-        if self.run.shares_pipes {
-            self.pipe_run(position).shared
-        } else {
-            None
-        }
-    }
-
-    /// One step of this channel; `input_ctx` is tagged with its input id.
-    fn step(
-        &self,
-        input_ctx: &TaskContext<T>,
-        thread_id: ThreadId,
-        local: &mut ChannelLocal,
-        lane: &mut [LanePipe],
-    ) -> BpResult<OpOutput<T::Batch>, T> {
-        if self.exec.cancelled.load(Ordering::Acquire) {
-            return Ok(OpOutput::Cancelled);
-        }
-
-        if local.sinking {
-            local.sinking = false;
-            return self.sink_step(input_ctx, thread_id, local, None);
-        }
-
-        if let Some(pipe_id) = local.pipe_stack.pop() {
-            return self.pipe_step(input_ctx, thread_id, local, lane, pipe_id, None);
-        }
-
-        if !local.source_done {
-            match self.source.source(input_ctx, thread_id)? {
-                OpOutput::Blocked(resumer) => return Ok(OpOutput::Blocked(resumer)),
-                OpOutput::Finished(batch) => {
-                    local.source_done = true;
-                    if let Some(batch) = batch {
-                        return self.pipe_step(input_ctx, thread_id, local, lane, 0, Some(batch));
-                    }
-                }
-                OpOutput::SourcePipeHasMore(batch) => {
-                    return self.pipe_step(input_ctx, thread_id, local, lane, 0, Some(batch));
-                }
-                other => {
-                    return violation::<T>(format!("invalid source output: {}", other.label()))
-                }
-            }
-        }
-
-        // Drain the pipes in order. A pipe with several inputs is drained by the last of
-        // them to get here; the channel finishes at the pipe otherwise.
-        while local.draining < self.pipes.len() {
-            let drain_id = local.draining;
-            if local.arrived <= drain_id {
-                local.arrived = drain_id + 1;
-                // A pipe that is not shared has one input: this channel's.
-                if let Some(pipe) = self.shared(drain_id) {
-                    let arrivals = &mut lane[pipe].arrivals;
-                    *arrivals += 1;
-                    if *arrivals < self.pipe_run(drain_id).num_inputs {
-                        local.draining = self.pipes.len();
-                        return Ok(OpOutput::Finished(None));
-                    }
-                }
-            }
-            if !self
-                .exec
-                .draining
-                .contains(&(self.run.first_pipe + drain_id))
-            {
-                local.draining += 1;
-                continue;
-            }
-            let drain_out = self.pipes[drain_id].drain(input_ctx, thread_id)?;
-
-            if local.yielded {
-                if !matches!(drain_out, OpOutput::PipeYieldBack) {
-                    return violation::<T>(format!(
-                        "drain yield handshake must resume with PIPE_YIELD_BACK, got {}",
-                        drain_out.label()
-                    ));
-                }
-                local.yielded = false;
-                return Ok(OpOutput::PipeYieldBack);
-            }
-
-            match drain_out {
-                OpOutput::PipeYield => {
-                    local.yielded = true;
-                    return Ok(OpOutput::PipeYield);
-                }
-                OpOutput::Blocked(resumer) => return Ok(OpOutput::Blocked(resumer)),
-                OpOutput::SourcePipeHasMore(batch) => {
-                    return self.pipe_step(
-                        input_ctx,
-                        thread_id,
-                        local,
-                        lane,
-                        drain_id + 1,
-                        Some(batch),
-                    );
-                }
-                OpOutput::Finished(batch) => {
-                    local.draining += 1;
-                    if let Some(batch) = batch {
-                        return self.pipe_step(
-                            input_ctx,
-                            thread_id,
-                            local,
-                            lane,
-                            drain_id + 1,
-                            Some(batch),
-                        );
-                    }
-                }
-                other => return violation::<T>(format!("invalid drain output: {}", other.label())),
-            }
-        }
-
-        Ok(OpOutput::Finished(None))
-    }
-
-    fn pipe_step(
-        &self,
-        ctx: &TaskContext<T>,
-        thread_id: ThreadId,
-        local: &mut ChannelLocal,
-        lane: &mut [LanePipe],
-        pipe_id: usize,
-        mut input: Option<T::Batch>,
-    ) -> BpResult<OpOutput<T::Batch>, T> {
-        for (index, pipe) in self.pipes.iter().enumerate().skip(pipe_id) {
-            let out = pipe.pipe(ctx, thread_id, input)?;
-            if let Some(shared) = self.shared(index) {
-                // Output the pipe must be re-entered for holds off the other channels.
-                let pending = matches!(
-                    out,
-                    OpOutput::SourcePipeHasMore(_)
-                        | OpOutput::Blocked(_)
-                        | OpOutput::PipeYield
-                        | OpOutput::PipeYieldBack
-                );
-                lane[shared].holder = pending.then_some(self.index);
-            }
-
-            if local.yielded {
-                if !matches!(out, OpOutput::PipeYieldBack) {
-                    return violation::<T>(format!(
-                        "pipe yield handshake must resume with PIPE_YIELD_BACK, got {}",
-                        out.label()
-                    ));
-                }
-                local.pipe_stack.push(index);
-                local.yielded = false;
-                return Ok(OpOutput::PipeYieldBack);
-            }
-
-            match out {
-                OpOutput::PipeYield => {
-                    local.pipe_stack.push(index);
-                    local.yielded = true;
-                    return Ok(OpOutput::PipeYield);
-                }
-                OpOutput::Blocked(resumer) => {
-                    local.pipe_stack.push(index);
-                    return Ok(OpOutput::Blocked(resumer));
-                }
-                OpOutput::PipeSinkNeedsMore => return Ok(OpOutput::PipeSinkNeedsMore),
-                OpOutput::PipeEven(batch) => {
-                    input = Some(batch);
-                }
-                OpOutput::SourcePipeHasMore(batch) => {
-                    local.pipe_stack.push(index);
-                    input = Some(batch);
-                }
-                other => return violation::<T>(format!("invalid pipe output: {}", other.label())),
-            }
-        }
-
-        self.sink_step(ctx, thread_id, local, input)
-    }
-
-    fn sink_step(
-        &self,
-        ctx: &TaskContext<T>,
-        thread_id: ThreadId,
-        local: &mut ChannelLocal,
-        input: Option<T::Batch>,
-    ) -> BpResult<OpOutput<T::Batch>, T> {
-        match self.exec.stage.sink.sink(ctx, thread_id, input)? {
-            OpOutput::PipeSinkNeedsMore => Ok(OpOutput::PipeSinkNeedsMore),
-            OpOutput::Blocked(resumer) => {
-                local.sinking = true;
-                Ok(OpOutput::Blocked(resumer))
-            }
-            other => violation::<T>(format!("invalid sink output: {}", other.label())),
-        }
-    }
-}
-
-/// Reports an operator output that breaks the protocol: an error if the binding
-/// defines [`PipelineTypes::protocol_error`], a panic otherwise. Either way the caller
-/// cancels the plan, as for any operator error.
-fn violation<T: PipelineTypes>(message: String) -> BpResult<OpOutput<T::Batch>, T> {
-    match T::protocol_error(&message) {
-        Some(error) => Err(error),
-        None => panic!("operator protocol violation: {message}"),
     }
 }
 

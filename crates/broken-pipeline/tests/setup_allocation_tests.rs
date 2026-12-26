@@ -12,6 +12,7 @@ use broken_pipeline::{
     compile, BpResult, OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes,
     SharedPipeOp, SinkOperator, SourceOperator, TaskContext, ThreadId,
 };
+use broken_pipeline::{Continuation, Task, TaskGroup, TaskStatus};
 
 thread_local!(static ALLOCATIONS: Cell<usize> = const { Cell::new(0) });
 
@@ -122,4 +123,45 @@ fn each_further_channel_costs_its_own_pipe_list() {
     // Every lane keeps the state of its further channels and of the shared pipes apart.
     assert_eq!(allocations(3, 1), [10, 2, 2 + LOCK]);
     assert_eq!(allocations(3, 4), [10, 2, 4 * (2 + LOCK)]);
+}
+
+/// The query context stays a block of its own, because the host can share it.
+#[test]
+fn a_context_of_plain_functions_takes_two_blocks() {
+    let (ctx, blocks) = counted(|| {
+        TaskContext::<Types>::with_functions(
+            (),
+            || Err("no resumer".into()),
+            |resumers| Err(format!("no awaiter for {}", resumers.len())),
+        )
+    });
+    assert_eq!(blocks, 2);
+    let (resumer, awaiter) = (ctx.make_resumer(), ctx.make_awaiter(vec![]));
+    assert_eq!(resumer.err().as_deref(), Some("no resumer"));
+    assert_eq!(awaiter.err().as_deref(), Some("no awaiter for 0"));
+}
+
+#[test]
+fn a_static_name_is_not_copied() {
+    // The functions are not zero-sized, as real ones are not.
+    let steps = 1;
+    let (group, blocks) = counted(|| {
+        let task = Task::with_static_name("merge", move |_: &TaskContext<Types>, id| {
+            assert!(id < steps);
+            Ok(TaskStatus::Finished)
+        });
+        let last = Continuation::with_static_name("publish", move |_: &TaskContext<Types>| {
+            assert_eq!(steps, 1);
+            Ok(TaskStatus::Finished)
+        });
+        TaskGroup::with_static_name("finish", task, steps, Some(last))
+    });
+    // One for each function.
+    assert_eq!(blocks, 2);
+    let last = group.continuation().unwrap();
+    let names = [group.name(), group.task().name(), last.name()];
+    assert_eq!(names, ["finish", "merge", "publish"]);
+    let ctx = TaskContext::with_functions((), || Err(String::new()), |_| Err(String::new()));
+    assert!(group.task().run(&ctx, 0).unwrap().is_finished());
+    assert!(last.run(&ctx).unwrap().is_finished());
 }

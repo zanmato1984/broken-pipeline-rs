@@ -14,6 +14,9 @@ version. Releases are tagged on GitHub; neither crate is published to crates.io.
   code.
 - `LaneProgress::source_ended`: a host that reads a source through `ChannelLane::pull`
   knows with the last batch that no other follows.
+- `TaskContext::with_functions`, for a scheduler whose resumers and awaiters need nothing
+  of it, and `Task`, `Continuation` and `TaskGroup::with_static_name`. A host that builds
+  a context and groups per request saves the two factories and two copies of each name.
 
 ### Changed
 

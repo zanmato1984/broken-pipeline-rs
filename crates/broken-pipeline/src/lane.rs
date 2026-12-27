@@ -8,7 +8,9 @@
 //! Such a host takes over what the runtime around the lanes does: it asks each pipe for
 //! its drain when the stage starts, waits for the resumer of a `Blocked` output before
 //! the next step, runs the task groups of the operators in their order, and runs
-//! nothing more after an error or a panic.
+//! nothing more after an error or a panic. If an operator reads
+//! [`TaskContext::input_id`], the host tags the context it passes
+//! ([`TaskContext::with_input_id`]); a lane hands it on as it is.
 
 use crate::operator::{OpOutput, SharedPipeOp, SharedSinkOp, SharedSourceOp};
 use crate::pipeline_exec::PipeRun;
@@ -158,7 +160,9 @@ impl<'a, T: PipelineTypes> ChannelLane<'a, T> {
     ///
     /// # Panics
     ///
-    /// Panics if the lane [is pending](LaneProgress::is_pending).
+    /// Panics if the lane [is pending](LaneProgress::is_pending), or if
+    /// [`finish`](Self::finish) has begun to drain its pipes: what they made of the batch
+    /// would never come out.
     pub fn offer(
         &mut self,
         ctx: &TaskContext<T>,
@@ -168,6 +172,10 @@ impl<'a, T: PipelineTypes> ChannelLane<'a, T> {
         assert!(
             !self.progress.is_pending(),
             "the lane must be resumed first"
+        );
+        assert!(
+            self.progress.arrived == 0,
+            "the lane takes no batch once its pipes are drained"
         );
         self.pipe_step(ctx, thread_id, 0, Some(batch))
     }

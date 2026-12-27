@@ -218,6 +218,20 @@ fn a_pending_lane_takes_no_batch() {
 }
 
 #[test]
+#[should_panic(expected = "the lane takes no batch once its pipes are drained")]
+fn a_drained_lane_takes_no_batch() {
+    let steps = vec![vec![out(PipeSinkNeedsMore), out(PipeSinkNeedsMore)]];
+    let pipe = ScriptedPipe::new("Pipe", steps, vec![], None, trace_log());
+    let pipes = vec![shared_pipe(pipe)];
+    let ctx = test_context();
+    let mut progress = LaneProgress::default();
+    let mut lane = ChannelLane::new(&pipes, None, &[], &mut progress);
+    assert!(lane.offer(&ctx, 0, 1).is_ok());
+    assert!(matches!(lane.finish(&ctx, 0), Ok(OpOutput::Finished(None))));
+    let _ = lane.offer(&ctx, 0, 2);
+}
+
+#[test]
 #[should_panic(expected = "the lane has nothing to resume")]
 fn a_lane_that_is_not_pending_cannot_be_resumed() {
     let mut progress = LaneProgress::default();

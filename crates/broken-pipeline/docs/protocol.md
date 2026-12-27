@@ -181,6 +181,9 @@ the progress of a lane itself, a `LaneProgress`, and step it through a `ChannelL
 The host then keeps the contracts below itself: it runs the operators' task groups, asks
 `has_drain` when the stage starts, waits for the resumer of a `Blocked` output, and stops
 at an error. An implicit source starts a later stage, which `compile` would have made.
+`PipeExec` tags the context of every call with the channel's input id. A lane passes on the
+host's context as it is, so for an operator that reads `input_id` the host tags it with
+`TaskContext::with_input_id`.
 
 ## Contracts
 

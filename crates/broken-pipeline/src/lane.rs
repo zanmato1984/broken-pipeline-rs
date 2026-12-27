@@ -268,16 +268,21 @@ impl<'a, T: PipelineTypes> ChannelLane<'a, T> {
         thread_id: ThreadId,
         source: &SharedSourceOp<T>,
     ) -> BpResult<OpOutput<T::Batch>, T> {
-        if !self.progress.is_pending() && !self.progress.source_done {
+        if self.progress.is_pending() {
+            return self.resume(ctx, thread_id);
+        }
+        if !self.progress.source_done {
             match source.source(ctx, thread_id)? {
                 OpOutput::Blocked(resumer) => return Ok(OpOutput::Blocked(resumer)),
                 OpOutput::Finished(batch) => {
                     self.progress.source_done = true;
-                    if let Some(batch) = batch {
-                        return self.offer(ctx, thread_id, batch);
+                    if batch.is_some() {
+                        return self.pipe_step(ctx, thread_id, 0, batch);
                     }
                 }
-                OpOutput::SourcePipeHasMore(batch) => return self.offer(ctx, thread_id, batch),
+                OpOutput::SourcePipeHasMore(batch) => {
+                    return self.pipe_step(ctx, thread_id, 0, Some(batch));
+                }
                 other => {
                     return violation::<T>(format!("invalid source output: {}", other.label()))
                 }

@@ -92,7 +92,7 @@ where
 }
 
 /// Per-group context handed to every task invocation: the query context plus the
-/// scheduler's resumer/awaiter factories.
+/// scheduler's way to make resumers and awaiters.
 ///
 /// Schedulers build it (for example with `make_task_context` in
 /// `broken-pipeline-schedule`); Broken Pipeline never constructs one itself.
@@ -107,8 +107,16 @@ pub struct TaskContext<T: PipelineTypes> {
 
 struct SharedContext<T: PipelineTypes> {
     context: Arc<T::Context>,
-    resumer_factory: ResumerFactory<T>,
-    awaiter_factory: AwaiterFactory<T>,
+    makers: Makers<T>,
+}
+
+/// What makes the scheduler's resumers and awaiters.
+enum Makers<T: PipelineTypes> {
+    Factories(ResumerFactory<T>, AwaiterFactory<T>),
+    Functions(
+        fn() -> BpResult<SharedResumer, T>,
+        fn(Vec<SharedResumer>) -> BpResult<SharedAwaiter, T>,
+    ),
 }
 
 impl<T: PipelineTypes> Clone for TaskContext<T> {
@@ -136,12 +144,24 @@ impl<T: PipelineTypes> TaskContext<T> {
         resumer_factory: ResumerFactory<T>,
         awaiter_factory: AwaiterFactory<T>,
     ) -> Self {
+        Self::with_makers(context, Makers::Factories(resumer_factory, awaiter_factory))
+    }
+
+    /// Creates a context that owns `context`, for a scheduler whose resumers and awaiters
+    /// need nothing of it. Plain functions are kept in the context itself, where a factory
+    /// is an allocation of its own.
+    pub fn with_functions(
+        context: T::Context,
+        make_resumer: fn() -> BpResult<SharedResumer, T>,
+        make_awaiter: fn(Vec<SharedResumer>) -> BpResult<SharedAwaiter, T>,
+    ) -> Self {
+        let makers = Makers::Functions(make_resumer, make_awaiter);
+        Self::with_makers(Arc::new(context), makers)
+    }
+
+    fn with_makers(context: Arc<T::Context>, makers: Makers<T>) -> Self {
         Self {
-            shared: Arc::new(SharedContext {
-                context,
-                resumer_factory,
-                awaiter_factory,
-            }),
+            shared: Arc::new(SharedContext { context, makers }),
             input_id: None,
         }
     }
@@ -188,12 +208,18 @@ impl<T: PipelineTypes> TaskContext<T> {
 
     /// Creates a resumer understood by the current scheduler.
     pub fn make_resumer(&self) -> BpResult<SharedResumer, T> {
-        (self.shared.resumer_factory)()
+        match &self.shared.makers {
+            Makers::Factories(make, _) => make(),
+            Makers::Functions(make, _) => make(),
+        }
     }
 
     /// Groups `resumers` into an awaiter understood by the current scheduler.
     pub fn make_awaiter(&self, resumers: Vec<SharedResumer>) -> BpResult<SharedAwaiter, T> {
-        (self.shared.awaiter_factory)(resumers)
+        match &self.shared.makers {
+            Makers::Factories(_, make) => make(resumers),
+            Makers::Functions(_, make) => make(resumers),
+        }
     }
 }
 
@@ -384,7 +410,15 @@ impl<T: PipelineTypes> Task<T> {
         }
     }
 
-    /// [`Task::with_hint`] sharing a name the caller keeps.
+    /// [`Task::new`] for a name that needs no copy.
+    pub fn with_static_name<F>(name: &'static str, func: F) -> Self
+    where
+        F: Fn(&TaskContext<T>, TaskId) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync + 'static,
+    {
+        Self::named(Name::Static(name), Arc::new(func))
+    }
+
+    /// [`Task::new`] sharing a name and a function the caller keeps.
     pub(crate) fn named(name: Name, func: Arc<dyn TaskFn<T>>) -> Self {
         Self {
             name,
@@ -449,6 +483,18 @@ impl<T: PipelineTypes> Continuation<T> {
         }
     }
 
+    /// [`Continuation::new`] for a name that needs no copy.
+    pub fn with_static_name<F>(name: &'static str, func: F) -> Self
+    where
+        F: Fn(&TaskContext<T>) -> BpResult<TaskStatus, T> + MaybeSend + MaybeSync + 'static,
+    {
+        Self {
+            name: Name::Static(name),
+            func: Arc::new(func),
+            hint: TaskHint::default(),
+        }
+    }
+
     /// Runs one step of the continuation.
     pub fn run(&self, ctx: &TaskContext<T>) -> BpResult<TaskStatus, T> {
         (self.func)(ctx)
@@ -502,6 +548,22 @@ impl<T: PipelineTypes> TaskGroup<T> {
             task,
             num_tasks,
             continuation: None,
+        }
+    }
+
+    /// [`TaskGroup::new`], or [`TaskGroup::with_continuation`], for a name that needs no
+    /// copy.
+    pub fn with_static_name(
+        name: &'static str,
+        task: Task<T>,
+        num_tasks: usize,
+        continuation: Option<Continuation<T>>,
+    ) -> Self {
+        Self {
+            name: Name::Static(name),
+            task,
+            num_tasks,
+            continuation,
         }
     }
 

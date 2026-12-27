@@ -18,6 +18,8 @@
 //!   stages at implicit sources.
 //! - [`pipeline_exec`]: [`PipeExec`], the reference small-step runtime that runs a
 //!   stage as `dop` parallel task instances.
+//! - [`lane`]: that runtime's step rules for one channel, for a host that brings the
+//!   batches itself.
 //! - [`traits::arrow`] (feature `arrow`, on by default): an Apache Arrow binding.
 //!
 //! Schedulers are not part of this crate: a host drives task groups with its own. The
@@ -120,6 +122,7 @@
 mod arc_map;
 pub mod compile;
 pub mod guide;
+pub mod lane;
 mod name;
 pub mod operator;
 pub mod pipeline;
@@ -129,6 +132,7 @@ pub mod traits;
 pub mod types;
 
 pub use compile::{compile, CompileError};
+pub use lane::{ChannelLane, LaneProgress};
 pub use operator::{
     OpOutput, PipeOperator, SharedPipeOp, SharedSinkOp, SharedSourceOp, SinkOperator,
     SourceOperator,
